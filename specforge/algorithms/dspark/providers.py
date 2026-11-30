@@ -94,6 +94,12 @@ def resume_contract(config, draft_model, training_model):
     if str(training_model.dspark_loss_mode) == "kl":
         contract["dspark_loss_mode"] = "kl"
         contract["dspark_kl_loss_alpha"] = float(training_model.dspark_kl_loss_alpha)
+    if str(training_model.dspark_loss_mode) == "lk":
+        contract["dspark_loss_mode"] = "lk"
+        contract["dspark_lk_loss_type"] = str(training_model.dspark_lk_loss_type)
+        contract["dspark_lk_loss_alpha"] = float(training_model.dspark_lk_loss_alpha)
+        contract["dspark_lk_kl_scale"] = float(training_model.dspark_lk_kl_scale)
+        contract["dspark_lk_kl_decay"] = float(training_model.dspark_lk_kl_decay)
     if getattr(draft_model, "requires_engram_history", False):
         contract["dspark_engram_table_5x_lr"] = config.training.dspark_engram_table_5x_lr
         contract["dspark_train_engram_only"] = config.training.dspark_train_engram_only

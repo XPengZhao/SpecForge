@@ -515,10 +515,17 @@ class TrainingConfig(StrictConfigModel):
     dspark_backbone_muon: bool = False
     #: Apply 5x learning rate and zero weight decay to the Engram lookup embeddings.
     dspark_engram_table_5x_lr: bool = False
-    dspark_loss_mode: Literal["original", "kl"] = "original"
+    dspark_loss_mode: Literal["original", "kl", "lk"] = "original"
     dspark_ce_loss_alpha: float = Field(default=0.1, ge=0.0)
     dspark_l1_loss_alpha: float = Field(default=0.9, ge=0.0)
     dspark_kl_loss_alpha: float = Field(default=1.0, ge=0.0)
+    #: LK objective variant for ``dspark_loss_mode="lk"``: ``"alpha"`` maximizes
+    #: the expected acceptance rate (-log), ``"lambda"`` adaptively mixes the KL
+    #: loss with the acceptance gap per position.
+    dspark_lk_loss_type: Optional[Literal["alpha", "lambda"]] = None
+    dspark_lk_loss_alpha: float = Field(default=1.0, ge=0.0)
+    dspark_lk_kl_scale: float = Field(default=1.0, ge=0.0)
+    dspark_lk_kl_decay: float = Field(default=1.0, ge=0.0)
     dspark_tau_loss_alpha: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     dspark_confidence_head_alpha: float = Field(default=1.0, ge=0.0)
     #: Recompute the per-position DSpark loss (CE + L1 + confidence) under
@@ -579,6 +586,11 @@ class TrainingConfig(StrictConfigModel):
             raise ValueError("training.dspark_engram_table_5x_lr requires strategy=dspark")
         if self.dspark_train_engram_only and self.strategy != "dspark":
             raise ValueError("training.dspark_train_engram_only requires strategy=dspark")
+        if (self.dspark_loss_mode == "lk") != (self.dspark_lk_loss_type is not None):
+            raise ValueError(
+                "training.dspark_lk_loss_type requires dspark_loss_mode='lk' "
+                "(and vice versa)"
+            )
         if self.resume_learning_rate is not None and self.resume_from is None:
             raise ValueError(
                 "training.resume_learning_rate requires training.resume_from"

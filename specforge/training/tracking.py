@@ -76,7 +76,11 @@ def dspark_tensorboard_metrics(
     hierarchical tags in both modes. Select by objective mode, never by value:
     a legitimate zero is still a useful observation.
     """
-    components = {"ce_loss", "l1_loss"} if loss_mode == "original" else {"kl_loss"}
+    components = (
+        {"ce_loss", "l1_loss"}
+        if loss_mode == "original"
+        else {"lk_loss"} if loss_mode == "lk" else {"kl_loss"}
+    )
     train = components | {
         "loss_weighted", "confidence_loss", "confidence_mae", "acc", "tau_probabilistic",
         "grad_norm", "lr", "log_interval_sec",
@@ -93,13 +97,18 @@ def dspark_tensorboard_metrics(
         or (key.startswith("eval/") and (
             key[5:] in evaluation
             or re.fullmatch(r"accept_rate@\d+|mtp_\d+_accuracy", key[5:])
-            or re.fullmatch(r"mtp_\d+_" + ("ce" if loss_mode == "original" else "kl"), key[5:])
+            or re.fullmatch(
+                r"mtp_\d+_" + ("ce" if loss_mode == "original" else "lk" if loss_mode == "lk" else "kl"),
+                key[5:],
+            )
         ))
     }
     grouped = {}
-    component = "ce" if loss_mode == "original" else "kl"
+    component = (
+        "ce" if loss_mode == "original" else "lk" if loss_mode == "lk" else "kl"
+    )
     for key, value in selected.items():
-        position = re.fullmatch(r"(train|eval)/mtp_(\d+)_(loss|ce|kl|l1)", key)
+        position = re.fullmatch(r"(train|eval)/mtp_(\d+)_(loss|ce|kl|lk|l1)", key)
         if position:
             phase, index, name = position.groups()
             name = component if name == "loss" else name

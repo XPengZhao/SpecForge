@@ -609,6 +609,92 @@ class TestDFlashLosses(unittest.TestCase):
                 loss_mask=self.loss_mask,
             )
 
+    def _lk_reference(self, lk_loss_type, kl_scale=1.0, kl_decay=1.0):
+        """Brute-force LK loss over the fixed-logits fixture."""
+        target_logits = self.lk_target_logits
+        draft_probs = self.logits.float().softmax(dim=-1)
+        target_probs = target_logits.float().softmax(dim=-1)
+        acceptance = torch.minimum(target_probs, draft_probs).sum(dim=-1)
+        if lk_loss_type == "alpha":
+            lk = -torch.log(acceptance.clamp_min(1e-8))
+        else:
+            kl = F.kl_div(
+                self.logits.float().log_softmax(dim=-1),
+                target_probs,
+                reduction="none",
+            ).sum(dim=-1)
+            kl_weight = kl_scale * torch.exp(-kl_decay * acceptance.detach())
+            lk = kl_weight * kl + (1.0 - kl_weight) * (1.0 - acceptance)
+        _targets, eval_mask = _dspark_targets_and_mask(
+            self.input_ids,
+            self.loss_mask,
+            self.anchors,
+            self.keep_mask,
+            self.logits.shape[2],
+        )
+        mask = eval_mask.to(torch.float32)
+        return (lk * mask).sum() / mask.sum()
+
+    def _run_lk(self, lk_loss_type, kl_scale=1.0, kl_decay=1.0):
+        target_logits = torch.randn_like(self.logits)
+        self.lk_target_logits = target_logits
+        model = _make_dspark_model(
+            self.logits,
+            self.anchors,
+            self.keep_mask,
+            lm_head=_DualFixedHead(self.logits, target_logits).double(),
+            dspark_loss_mode="lk",
+            dspark_lk_loss_type=lk_loss_type,
+            dspark_lk_kl_scale=kl_scale,
+            dspark_lk_kl_decay=kl_decay,
+            dspark_ce_loss_alpha=0.0,
+            dspark_l1_loss_alpha=0.0,
+            dspark_confidence_head_alpha=0.0,
+        )
+        loss, _accuracy, metrics = model(
+            input_ids=self.input_ids,
+            hidden_states=self.hidden_states,
+            loss_mask=self.loss_mask,
+            target_last_hidden_states=torch.zeros_like(self.hidden_states),
+        )
+        return loss, metrics
+
+    def test_dspark_lk_alpha_matches_reference(self):
+        loss, metrics = self._run_lk("alpha")
+        torch.testing.assert_close(
+            loss.detach(), self._lk_reference("alpha"), rtol=1e-5, atol=1e-6,
+            check_dtype=False,
+        )
+        stats = metrics["log_window"]
+        self.assertIn("lk_loss", stats["sums"])
+        self.assertGreater(stats["sums"]["lk_loss"].item(), 0.0)
+
+    def test_dspark_lk_lambda_matches_reference(self):
+        loss, _metrics = self._run_lk("lambda", kl_scale=0.7, kl_decay=2.5)
+        torch.testing.assert_close(
+            loss.detach(),
+            self._lk_reference("lambda", kl_scale=0.7, kl_decay=2.5),
+            rtol=1e-5,
+            atol=1e-6,
+            check_dtype=False,
+        )
+
+    def test_dspark_lk_mode_requires_loss_type(self):
+        with self.assertRaisesRegex(ValueError, "dspark_lk_loss_type"):
+            _make_dspark_model(
+                self.logits,
+                self.anchors,
+                self.keep_mask,
+                dspark_loss_mode="lk",
+            )
+        with self.assertRaisesRegex(ValueError, "dspark_loss_mode='lk'"):
+            _make_dspark_model(
+                self.logits,
+                self.anchors,
+                self.keep_mask,
+                dspark_lk_loss_type="alpha",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
