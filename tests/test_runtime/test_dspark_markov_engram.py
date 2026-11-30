@@ -13,6 +13,11 @@ from specforge.config.schema import TrainingConfig
 from specforge.export.checkpoint_io import materialize_draft
 from specforge.cli import main as specforge_cli
 from specforge.modeling.draft.dspark import DSparkDraftModel
+from specforge.modeling.draft.markov_engram import (
+    _PATTERN_OFFSETS,
+    EngramMemory,
+    engram_weight_layout,
+)
 from specforge.optimizer import BF16Optimizer
 from specforge.training.model_loading import warm_start_draft_model
 from specforge.training.strategies.base import DSparkTrainStrategy
@@ -414,3 +419,88 @@ def test_scratch_build_matches_seeded_vanilla_and_anchor_sampling(
     vanilla.save_pretrained(tmp_path)
     cfg.model.draft_checkpoint_path = str(tmp_path)
     check(model_providers.build_registered_draft(cfg, config()))
+
+
+def pattern_reference(prefix, pattern, options):
+    """Brute-force bucket id for one head pattern; prefix ends with the candidate."""
+    offsets = _PATTERN_OFFSETS[pattern]
+    if len(prefix) <= max(offsets):
+        return -1
+    mixed = 0
+    for offset in offsets:
+        mixed ^= prefix[len(prefix) - 1 - offset] * options["hash_multipliers"][offset]
+    return mixed % options["bucket_counts"]
+
+
+def engram_options(**overrides):
+    options = dict(
+        hash_version="xor_v1",
+        heads_per_order=2,
+        bucket_counts=[31, 37, 41, 43],
+        hash_multipliers=[73856093, 19349663, 83492791],
+        head_dim=2,
+    )
+    options.update(overrides)
+    return options
+
+
+def test_engram_default_patterns_reproduce_legacy_layout():
+    options = engram_options()
+    memory = EngramMemory(options, 8, 4, 1e-6)
+    assert memory.pattern_names == ("t-1|t", "t-1|t", "t-2|t-1|t", "t-2|t-1|t")
+    ids = torch.tensor([[5, 0, 9, 9], [3, 1, 2, 7]])
+    buckets = memory.bucket_ids(ids)
+    for b in range(2):
+        for p in range(ids.size(1)):
+            expected = torch.tensor(
+                bucket_reference(ids[b, : p + 1].tolist(), options)
+            )
+            torch.testing.assert_close(buckets[b, p], expected)
+
+
+def test_engram_mixed_head_patterns_bucket_ids():
+    patterns = ["t-2", "t-1", "t-2|t", "t-2|t-1", "t-1|t", "t-2|t-1|t"]
+    options = engram_options(
+        head_patterns=patterns, bucket_counts=[17, 19, 23, 29, 31, 37]
+    )
+    memory = EngramMemory(options, 8, 4, 1e-6)
+    ids = torch.tensor([[5, 0, 9, 9], [3, 1, 2, 7]])
+    buckets = memory.bucket_ids(ids)
+    assert buckets.shape == (2, 4, 6)
+    for b in range(2):
+        for p in range(ids.size(1)):
+            prefix = ids[b, : p + 1].tolist()
+            expected = [
+                pattern_reference(prefix, name, options) for name in patterns
+            ]
+            torch.testing.assert_close(buckets[b, p], torch.tensor(expected))
+    # Sequence starts must yield -1 for heads whose history is unavailable,
+    # while candidate-inclusive heads with full history stay valid.
+    assert (buckets[0, 0] == -1).all()
+    assert buckets[0, 1][4] != -1  # t-1|t needs only the previous token
+
+
+def test_engram_head_pattern_validation():
+    with pytest.raises(ValueError, match="Unsupported Engram head patterns"):
+        EngramMemory(engram_options(head_patterns=["t-3"]), 8, 4, 1e-6)
+    with pytest.raises(ValueError, match="bucket count"):
+        EngramMemory(
+            engram_options(
+                head_patterns=["t-1|t", "t-2|t-1|t"], bucket_counts=[31, 37, 41]
+            ),
+            8,
+            4,
+            1e-6,
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        EngramMemory(engram_options(head_patterns=[]), 8, 4, 1e-6)
+
+
+def test_engram_weight_layout_tracks_head_patterns():
+    legacy = engram_options()
+    mixed = engram_options(
+        head_patterns=["t-1|t", "t-2|t-1|t"], bucket_counts=[31, 37]
+    )
+    assert "head_patterns" not in engram_weight_layout(legacy)
+    assert engram_weight_layout(mixed)["head_patterns"] == ["t-1|t", "t-2|t-1|t"]
+    assert engram_weight_layout(legacy) != engram_weight_layout(mixed)

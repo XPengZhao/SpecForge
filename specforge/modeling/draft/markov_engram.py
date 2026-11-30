@@ -6,6 +6,21 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+# Key pattern per hash head, as the n-gram positions it mixes. Offsets count
+# back from the candidate token: 0 = the candidate itself, 1 = the previous
+# token, 2 = the one before that. Position k is hashed with multipliers[k];
+# a head's key is the XOR of the products of its pattern's positions.
+# "t-1|t" and "t-2|t-1|t" are the original bigram/trigram keys; keys without
+# the candidate ("t-2", "t-1", "t-2|t-1") provide context-only modulation.
+_PATTERN_OFFSETS = {
+    "t-2": (2,),
+    "t-1": (1,),
+    "t-2|t": (2, 0),
+    "t-2|t-1": (2, 1),
+    "t-1|t": (1, 0),
+    "t-2|t-1|t": (2, 1, 0),
+}
+
 
 def engram_weight_layout(options):
     """Return the options that must match when loading trained Engram weights."""
@@ -40,10 +55,23 @@ class EngramMemory(nn.Module):
         self.heads_per_order = config.get("heads_per_order", 2)
         if type(self.heads_per_order) is not int or self.heads_per_order < 1:
             raise ValueError("Engram heads_per_order must be a positive integer")
+        patterns = config.get("head_patterns")
+        if patterns is None:
+            # Legacy layout: heads_per_order bigram heads, then trigram heads.
+            patterns = ["t-1|t"] * self.heads_per_order + [
+                "t-2|t-1|t"
+            ] * self.heads_per_order
+        if not isinstance(patterns, (list, tuple)) or not patterns:
+            raise ValueError("Engram head_patterns must be a non-empty list")
+        unknown = sorted({p for p in patterns if p not in _PATTERN_OFFSETS})
+        if unknown:
+            raise ValueError(f"Unsupported Engram head patterns: {unknown}")
+        self.pattern_names = tuple(patterns)
+        self.patterns = tuple(_PATTERN_OFFSETS[name] for name in self.pattern_names)
         self.bucket_counts = tuple(config["bucket_counts"])
         self.multipliers = tuple(config["hash_multipliers"])
         if (
-            len(self.bucket_counts) != 2 * self.heads_per_order
+            len(self.bucket_counts) != len(self.patterns)
             or len(set(self.bucket_counts)) != len(self.bucket_counts)
             or any(type(n) is not int or n < 2 for n in self.bucket_counts)
         ):
@@ -85,21 +113,23 @@ class EngramMemory(nn.Module):
                 nn.init.zeros_(self.vector_gate_proj.bias)
 
     def bucket_ids(self, input_ids):
-        """[batch, sequence, 2 * heads_per_order]; -1 denotes unavailable history for that order."""
+        """[batch, sequence, heads]; -1 denotes unavailable history for a head's pattern."""
         ids = input_ids.long()
         padded = F.pad(ids, (2, 0), value=-1)
-        older, prev = padded[:, :-2], padded[:, 1:-1]
-        m0, m1, m2 = self.multipliers  # newest to oldest, signed int64
-        bigram = (ids * m0) ^ (prev * m1)
-        trigram = bigram ^ (older * m2)
+        tokens = (ids, padded[:, 1:-1], padded[:, :-2])  # t, t-1, t-2
+        # One multiplier per position, newest to oldest; a head's key is the
+        # XOR of the products of the positions its pattern names.
+        products = tuple(
+            tokens[offset] * self.multipliers[offset] for offset in range(3)
+        )
         heads = []
-        for i, count in enumerate(self.bucket_counts):
-            mixed, valid = (
-                (bigram, prev >= 0)
-                if i < self.heads_per_order
-                else (trigram, (older >= 0) & (prev >= 0))
-            )
-            heads.append(torch.where(valid & (ids >= 0), mixed.remainder(count), -1))
+        for count, offsets in zip(self.bucket_counts, self.patterns):
+            mixed, valid = 0, ids >= 0
+            for offset in offsets:
+                mixed = mixed ^ products[offset]
+                if offset:
+                    valid = valid & (tokens[offset] >= 0)
+            heads.append(torch.where(valid, mixed.remainder(count), -1))
         return torch.stack(heads, dim=-1)
 
     def forward(self, bucket_ids, hidden_states):
