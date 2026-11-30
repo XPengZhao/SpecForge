@@ -117,6 +117,14 @@ For BF16, six hidden-size-2,560 vectors at 4,096 tokens occupy approximately
 headroom for in-flight captures. Keep queue sizes and segment capacity
 consistent if changing sequence length or concurrency.
 
+Captured tensors reach the Mooncake sink through an asynchronous pinned-memory
+staging path (one dedicated copy stream per device, bitwise-identical to the
+previous synchronous copy). Pinned residency is bounded by
+`SPEC_CAPTURE_STAGING_BYTES` (default 16 GiB; it never shrinks, so this is
+also the steady-state host footprint, and slices beyond the budget fall back
+to the synchronous copy). Set `SPEC_CAPTURE_SYNC_COPY=1` to restore the
+original synchronous path for debugging.
+
 For a two-GPU smoke run, append both overrides:
 
 ```bash
