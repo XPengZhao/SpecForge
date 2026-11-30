@@ -100,6 +100,14 @@ def materialize_draft(
             raise ValueError(
                 "Draft config sample_from_anchor differs from the training checkpoint"
             )
+        if state.get("dspark_pos0_no_markov", False) != bool(
+            (getattr(draft_config, "dflash_config", None) or {}).get(
+                "pos0_no_markov", False
+            )
+        ):
+            raise ValueError(
+                "Draft config pos0_no_markov differs from the training checkpoint"
+            )
     checkpoint_layout = engram_weight_layout(state.get("dspark_engram"))
     if checkpoint_layout != engram_weight_layout(engram):
         raise ValueError(

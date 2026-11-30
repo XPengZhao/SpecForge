@@ -355,6 +355,9 @@ class DSparkDraftModel(DFlashDraftModel):
         self.sample_from_anchor = getattr(config, "sample_from_anchor", True)
         if not isinstance(self.sample_from_anchor, bool):
             raise ValueError("sample_from_anchor must be a boolean")
+        self.pos0_no_markov = dflash_config.get("pos0_no_markov", False)
+        if not isinstance(self.pos0_no_markov, bool):
+            raise ValueError("pos0_no_markov must be a boolean")
         self.markov_head = build_markov_head(
             config, dflash_config, initialize_memory=self._initialize_weights
         )
@@ -392,12 +395,19 @@ class DSparkDraftModel(DFlashDraftModel):
             return base_logits
         if prev_token_ids is None:
             raise ValueError("DSparkDraftModel requires prev_token_ids")
-        return self.markov_head.apply_block_logits(
+        draft_logits = self.markov_head.apply_block_logits(
             base_logits,
             token_ids=prev_token_ids,
             hidden_states=hidden_states,
             **({"bucket_ids": engram_bucket_ids} if self.requires_engram_history else {}),
         )
+        if self.pos0_no_markov and draft_logits.shape[-2] > 0:
+            # Ablation: the first predicted position of each block keeps the
+            # backbone's logits; only later positions receive the Markov bias
+            # (the head still computes position 0, its contribution is simply
+            # overwritten here).
+            draft_logits[..., 0, :] = base_logits[..., 0, :]
+        return draft_logits
 
     def _sample_draft_tokens(self, target, draft_hidden, block_output_ids):
         if self.requires_engram_history:

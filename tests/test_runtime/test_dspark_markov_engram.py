@@ -504,3 +504,32 @@ def test_engram_weight_layout_tracks_head_patterns():
     assert "head_patterns" not in engram_weight_layout(legacy)
     assert engram_weight_layout(mixed)["head_patterns"] == ["t-1|t", "t-2|t-1|t"]
     assert engram_weight_layout(legacy) != engram_weight_layout(mixed)
+
+
+@pytest.mark.parametrize("pos0_no_markov", [False, True])
+def test_engram_pos0_no_markov_keeps_backbone_logits(pos0_no_markov):
+    torch.manual_seed(7)
+    c = config()
+    c.dflash_config["pos0_no_markov"] = pos0_no_markov
+    draft = DSparkDraftModel(c)
+    memory = draft.markov_head.memory
+    assert draft.pos0_no_markov is pos0_no_markov
+    bsz, blocks, block_size = 2, 3, c.block_size
+    base = torch.randn(bsz, blocks, block_size, c.vocab_size)
+    hidden = torch.randn(bsz, blocks, block_size, c.hidden_size)
+    prev = torch.randint(0, c.vocab_size - 1, (bsz, blocks, block_size))
+    buckets = torch.randint(
+        0, 8, (bsz, blocks, block_size, len(memory.bucket_counts))
+    )
+    out = draft.apply_logits_head(
+        base,
+        prev_token_ids=prev,
+        hidden_states=hidden,
+        engram_bucket_ids=buckets,
+    )
+    assert out.shape == base.shape
+    if pos0_no_markov:
+        torch.testing.assert_close(out[..., 0, :], base[..., 0, :], rtol=0, atol=0)
+        assert not torch.equal(out[..., 1:, :], base[..., 1:, :])
+    else:
+        assert not torch.equal(out[..., 0, :], base[..., 0, :])
