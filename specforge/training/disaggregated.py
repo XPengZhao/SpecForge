@@ -599,14 +599,21 @@ def _build_online(
             with preparation_stage("producer.verify_prompt_plan") as summary:
                 for index, prompt in enumerate(prompts):
                     prompt.setdefault("task_id", f"prompt{index:012d}")
+                version = 2
+                if rebuild_checkpoint:
+                    checkpoint_path, state = read_producer_checkpoint(rebuild_checkpoint)
+                    if PLAN_KEY in state:
+                        version = state[PLAN_KEY]["version"]
                 plan = prompt_plan(
-                    prompts, seed=cfg.training.seed, epochs=cfg.training.num_epochs,
+                    prompts,
+                    version=version,
+                    seed=cfg.training.seed,
+                    epochs=cfg.training.num_epochs,
                     dp_size=cfg.deployment.trainer.nnodes * cfg.deployment.trainer.nproc_per_node,
                     batch_size=cfg.training.batch_size,
                     accumulation_steps=cfg.training.accumulation_steps,
                 )
                 if rebuild_checkpoint:
-                    checkpoint_path, state = read_producer_checkpoint(rebuild_checkpoint)
                     prompt_skip = validate_resume_plan(
                         state, plan, prompts, legacy_channel=cfg.training.resume_ref_channel,
                     )

@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import struct
 
 import numpy as np
 
@@ -17,17 +18,65 @@ def _prompt_json_default(value):
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-def prompt_plan(prompts, *, seed, epochs, dp_size, batch_size, accumulation_steps):
+def _prompt_json(prompt):
+    return json.dumps(
+        prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        default=_prompt_json_default,
+    ).encode()
+
+
+def _packed_text_field(value, dtype):
+    # The text prompt builder already emits contiguous int32 IDs and int8 masks.
+    if isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype == dtype:
+        return np.ascontiguousarray(value)
+    if isinstance(value, list) and all(type(item) is int for item in value):
+        bounds = np.iinfo(dtype)
+        if not value or (min(value) >= bounds.min and max(value) <= bounds.max):
+            return np.asarray(value, dtype=dtype)
+    return None
+
+
+_ID_DTYPE = np.dtype("<i4")
+_MASK_DTYPE = np.dtype("i1")
+_TEXT_KEYS = {"task_id", "payload"}
+_PAYLOAD_KEYS = {"input_ids", "loss_mask"}
+_TEXT_HEADER = struct.Struct("<QQQ")
+
+
+def _hash_prompt_v2(digest, prompt):
+    payload = prompt.get("payload")
+    if (prompt.keys() == _TEXT_KEYS and isinstance(prompt["task_id"], str)
+            and isinstance(payload, dict) and payload.keys() == _PAYLOAD_KEYS):
+        ids = _packed_text_field(payload["input_ids"], _ID_DTYPE)
+        mask = _packed_text_field(payload["loss_mask"], _MASK_DTYPE)
+        if ids is not None and mask is not None:
+            task_id = prompt["task_id"].encode()
+            digest.update(b"T")
+            digest.update(_TEXT_HEADER.pack(len(task_id), ids.nbytes, mask.nbytes))
+            digest.update(task_id)
+            digest.update(ids)
+            digest.update(mask)
+            return
+    # Custom adapters can supply additional fields. Fingerprint all of them.
+    encoded = _prompt_json(prompt)
+    digest.update(b"J")
+    digest.update(struct.pack("<Q", len(encoded)))
+    digest.update(encoded)
+
+
+def prompt_plan(prompts, *, seed, epochs, dp_size, batch_size, accumulation_steps, version=2):
     digest = hashlib.sha256()
-    for prompt in prompts:
-        encoded = json.dumps(
-            prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-            default=_prompt_json_default,
-        ).encode()
-        digest.update(encoded)
-        digest.update(b"\n")
+    if version == 2:
+        for prompt in prompts:
+            _hash_prompt_v2(digest, prompt)
+    elif version == 1:
+        for prompt in prompts:
+            digest.update(_prompt_json(prompt))
+            digest.update(b"\n")
+    else:
+        raise ValueError(f"unsupported online prompt plan version: {version}")
     return dict(
-        version=1, sha256=digest.hexdigest(), num_prompts=len(prompts),
+        version=version, sha256=digest.hexdigest(), num_prompts=len(prompts),
         seed=seed, epochs=epochs, dp_size=dp_size, batch_size=batch_size,
         accumulation_steps=accumulation_steps,
     )
@@ -41,7 +90,10 @@ def read_producer_checkpoint(path):
 
     directory = os.path.realpath(CheckpointManager.resolve_resume_dir(path))
     state = torch.load(os.path.join(directory, STATE_FILE), map_location="cpu", weights_only=False)
-    return directory, state
+    # The producer only needs cursor metadata during the full dataset scan.
+    fields = (PLAN_KEY, "global_step", "epoch", "epoch_batch", "epoch_samples",
+              "world_size", "batch_size", "accumulation_steps")
+    return directory, {name: state[name] for name in fields if name in state}
 
 
 def resume_cursor(state, plan):

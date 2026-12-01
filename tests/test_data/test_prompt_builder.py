@@ -239,7 +239,7 @@ class TestPreparePromptTasks(unittest.TestCase):
         task = _prompt_task(payload, "row", max_length=2, min_loss_tokens=1)
         task["task_id"] = legacy["task_id"]
         encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        plan = prompt_plan([task], seed=42, epochs=1, dp_size=7, batch_size=4, accumulation_steps=18)
+        plan = prompt_plan([task], version=1, seed=42, epochs=1, dp_size=7, batch_size=4, accumulation_steps=18)
         self.assertEqual(plan["sha256"], hashlib.sha256((encoded + "\n").encode()).hexdigest())
 
     def test_validation_precedes_narrowing(self):

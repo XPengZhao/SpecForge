@@ -52,8 +52,9 @@ def test_legacy_requires_and_verifies_original_prefix(tmp_path):
         validate_resume_plan(state, plan, prompts, legacy_channel=path)
 
 
+@pytest.mark.parametrize('numpy_payload', [False, True])
 @pytest.mark.parametrize('skip', [0, 4, 5, 8, 15])
-def test_rebuilt_producer_emits_exact_suffix_across_epochs(tmp_path, skip):
+def test_rebuilt_producer_emits_exact_suffix_across_epochs(tmp_path, skip, numpy_payload):
     from tests.test_runtime.test_disagg_multiserver import (
         _FakeMooncakeStore, _StubCaptureServer, MooncakeFeatureStore,
         StreamingRefChannel, _adapter, _build, _prompts, _published_refs,
@@ -63,6 +64,11 @@ def test_rebuilt_producer_emits_exact_suffix_across_epochs(tmp_path, skip):
     store = MooncakeFeatureStore(store=backend, store_id='run0')
     channel = StreamingRefChannel(str(tmp_path / 'refs.jsonl'))
     prompts = _prompts(5)
+    if numpy_payload:
+        import numpy as np
+        for prompt in prompts:
+            for name, dtype in (("input_ids", np.int32), ("loss_mask", np.int8)):
+                prompt["payload"][name] = np.asarray(prompt["payload"][name], dtype=dtype)
     _, drive = _build([_adapter(store, server)], prompts, store, channel,
                      lease=2, prompt_epochs=3, prompt_seed=42,
                      prompt_skip=skip, ordered_prompts=True)
@@ -164,3 +170,75 @@ def test_completed_cursor_includes_settled_tail_but_rejects_invalid_state(total)
                    {'epoch_samples': 1}, {'epoch': 2}):
         with pytest.raises(ValueError):
             resume_cursor(dict(state, **change), plan)
+
+
+def test_packed_plan_covers_contents_order_boundaries_and_metadata():
+    import numpy as np
+
+    options = dict(seed=42, epochs=1, dp_size=7, batch_size=4, accumulation_steps=18)
+
+    def task(name, ids, mask):
+        return {"task_id": name, "payload": {"input_ids": np.array(ids, dtype="<i4"),
+                                             "loss_mask": np.array(mask, dtype="i1")}}
+
+    a = task("甲", [2, 3], [1, 0])
+    b = task("乙", [4, 5], [0, 1])
+    plan = prompt_plan([a, b], **options)
+    assert plan["version"] == 2
+    with mock.patch("specforge.training.online_resume._prompt_json", side_effect=AssertionError):
+        assert prompt_plan([a, b], **options) == plan
+    a_list = {"task_id": "甲", "payload": {"input_ids": [2, 3], "loss_mask": [1, 0]}}
+    assert prompt_plan([a_list, b], **options) == plan
+    for changed in ([b, a], [task("丙", [2, 3], [1, 0]), b],
+                    [task("甲", [2, 4], [1, 0]), b], [task("甲", [2, 3], [0, 0]), b],
+                    [dict(a, metadata={"source": "new"}), b], [a]):
+        assert prompt_plan(changed, **options)["sha256"] != plan["sha256"]
+
+
+def test_compact_queue_payload_preserves_values_and_rejects_features():
+    from array import array
+    import numpy as np
+    from specforge.launch import _control_plane_prompts
+    from specforge.runtime.contracts import assert_no_tensors
+    from specforge.inference.adapters.server_capture import SGLangServerCaptureAdapter
+
+    original = {"task_id": "p0", "payload": {
+        "input_ids": np.array([1, 151935, 3], dtype=np.int32)[::2],
+        "loss_mask": np.array([0, 1], dtype=np.int8),
+    }}
+    converted, = _control_plane_prompts([original])
+    assert_no_tensors(converted)
+    for field in ("input_ids", "loss_mask"):
+        assert isinstance(converted["payload"][field], array)
+        assert SGLangServerCaptureAdapter._payload_list(converted["payload"][field]) == original["payload"][field].tolist()
+        assert isinstance(original["payload"][field], np.ndarray)
+    original["payload"]["hidden_states"] = np.zeros((2, 3), dtype=np.float32)
+    converted, = _control_plane_prompts([original])
+    with pytest.raises(TypeError, match="hidden_states"):
+        assert_no_tensors(converted)
+
+
+def test_compact_queue_payload_converts_any_integer_dtype_and_row_shape():
+    from array import array
+    import numpy as np
+    from specforge.launch import _control_plane_prompts
+    from specforge.runtime.contracts import assert_no_tensors
+    from specforge.inference.adapters.server_capture import SGLangServerCaptureAdapter
+
+    for input_ids in (
+        np.array([1, 151935, 3], dtype=np.int64),
+        np.array([[1, 151935, 3]], dtype=np.int64),
+        np.array([[1, 151935, 3]], dtype=np.int32),
+        np.array([3, 4, 5], dtype=np.int16),
+    ):
+        original = {"task_id": "p0", "payload": {
+            "input_ids": input_ids,
+            "loss_mask": np.array([[1, 0, 1]], dtype=np.int8),
+        }}
+        converted, = _control_plane_prompts([original])
+        assert_no_tensors(converted)
+        for field in ("input_ids", "loss_mask"):
+            packed = converted["payload"][field]
+            assert isinstance(packed, array)
+            expected = list(input_ids.reshape(-1)) if field == "input_ids" else [1, 0, 1]
+            assert SGLangServerCaptureAdapter._payload_list(packed) == expected

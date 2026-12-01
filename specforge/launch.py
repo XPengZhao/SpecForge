@@ -482,6 +482,41 @@ def _epoch_online_prompts(
     return out
 
 
+def _control_plane_prompts(prompts):
+    """Convert compact token columns to stdlib metadata at the queue boundary."""
+    from array import array
+
+    import numpy as np
+
+    for prompt in prompts:
+        payload = prompt.get("payload")
+        if not isinstance(payload, dict):
+            yield prompt
+            continue
+        converted = dict(payload)
+        for name, dtype, typecode in (
+            ("input_ids", np.dtype("int32"), "i"),
+            ("loss_mask", np.dtype("int8"), "b"),
+        ):
+            value = payload.get(name)
+            if not isinstance(value, np.ndarray):
+                continue
+            if value.ndim == 2 and value.shape[0] == 1:
+                value = value.reshape(-1)
+            if value.ndim != 1:
+                continue
+            packed = array(typecode)
+            if value.dtype == dtype and packed.itemsize == dtype.itemsize:
+                packed.frombytes(value.tobytes())
+            else:
+                # Any other integer dtype (e.g. int64 from a dataset loader)
+                # still converts through Python ints; non-integer dtypes fail
+                # loudly here instead of smuggling tensors downstream.
+                packed.extend(value.tolist())
+            converted[name] = packed
+        yield dict(prompt, payload=converted)
+
+
 def _assemble_server_rollout_workers(
     *,
     algorithm: AlgorithmRegistration,
@@ -1278,7 +1313,7 @@ def build_disagg_online_producer(
                 "controller.ingest_prompts start "
                 f"epoch={epoch + 1}/{prompt_epochs} prompts={epoch_count}"
             )
-            task_ids = controller.ingest_prompts(epoch_prompts)
+            task_ids = controller.ingest_prompts(_control_plane_prompts(epoch_prompts))
             status = controller.status()
             producer_timing(
                 "controller.ingest_prompts done "
