@@ -14,6 +14,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from numbers import Integral
 from typing import Any
 
+import numpy as np
+
 from .preparation_progress import preparation_rows, preparation_stage
 
 PromptTaskDict = dict[str, Any]
@@ -150,8 +152,15 @@ def _prepare_raw_prompts(
         train_only_last_turn=train_only_last_turn,
         minimum_valid_tokens=min_loss_tokens,
     )
-    # Online tasks need Python lists, not the preprocessor's training tensors.
-    # Restrict columns before iteration to avoid formatting unused attention masks.
+    # The Arrow cache file (when present) lets each worker memory-map the data
+    # itself instead of receiving a pickled copy through the spawn pipe.
+    cache_file = None
+    if cache_dir and cache_key:
+        candidate = os.path.join(cache_dir, f"{cache_key}.pkl")
+        if os.path.isfile(candidate):
+            cache_file = candidate
+    # Task payloads carry compact numpy arrays; restrict columns before
+    # iteration to avoid materializing unused attention masks.
     processed_dataset = processed_dataset.with_format(
         "numpy", columns=["input_ids", "loss_mask"]
     )
@@ -162,6 +171,7 @@ def _prepare_raw_prompts(
             max_length=max_length,
             min_loss_tokens=min_loss_tokens,
             limit=limit,
+            cache_file=cache_file,
         )
     rows = (
         (record, f"processed dataset row {index}")
@@ -228,10 +238,10 @@ def _prompt_task(record, source, *, max_length, min_loss_tokens):
     if "input_ids" not in record or "loss_mask" not in record:
         raise ValueError(f"{source} must contain both input_ids and loss_mask")
 
-    input_ids = _normalize_integer_sequence(
+    input_ids = _normalize_integer_array(
         record["input_ids"], field="input_ids", source=source, binary=False
     )
-    loss_mask = _normalize_integer_sequence(
+    loss_mask = _normalize_integer_array(
         record["loss_mask"], field="loss_mask", source=source, binary=True
     )
     if len(input_ids) != len(loss_mask):
@@ -239,15 +249,69 @@ def _prompt_task(record, source, *, max_length, min_loss_tokens):
             f"{source} has mismatched input_ids/loss_mask lengths: "
             f"{len(input_ids)} != {len(loss_mask)}"
         )
-    if not input_ids:
+    if not len(input_ids):
         raise ValueError(f"{source} contains an empty token sequence")
 
     input_ids = input_ids[:max_length]
     loss_mask = loss_mask[:max_length]
-    if sum(loss_mask) < min_loss_tokens:
+    if int(loss_mask.sum()) < min_loss_tokens:
         return None
 
+    # Compact numpy payloads: multiprocessing pickles them as raw buffers
+    # (microseconds) instead of millions of boxed Python integers, and the
+    # task list occupies ~10x less host memory. Consumers convert to lists
+    # at the JSON boundary.
     return {"payload": {"input_ids": input_ids, "loss_mask": loss_mask}}
+
+
+def _normalize_integer_array(
+    value: Any,
+    *,
+    field: str,
+    source: str,
+    binary: bool,
+) -> "np.ndarray":
+    """Vectorized twin of :func:`_normalize_integer_sequence`.
+
+    Same accepted inputs and error conditions, evaluated per array instead of
+    per element; returns a compact typed array (int32 token ids, int8 masks).
+    """
+    arr = np.asarray(value)
+    if arr.ndim == 2 and arr.shape[0] == 1:
+        arr = arr.reshape(-1)
+    if arr.ndim != 1:
+        raise ValueError(f"{source} field {field} must be one-dimensional")
+
+    if binary:
+        if arr.dtype == np.bool_:
+            arr = arr.astype(np.int8)
+        elif np.issubdtype(arr.dtype, np.integer):
+            pass
+        elif np.issubdtype(arr.dtype, np.floating):
+            # The scalar path used int(item) truncation; mirror it so float
+            # 0/1 masks keep validating.
+            arr = arr.astype(np.int64)
+        else:
+            raise ValueError(
+                f"{source} field {field} must be an integer, got {arr.dtype}"
+            )
+        if arr.size:
+            bad = (arr != 0) & (arr != 1)
+            if bad.any():
+                index = int(np.flatnonzero(bad)[0])
+                raise ValueError(
+                    f"{source} field {field}[{index}] must be 0 or 1, got "
+                    f"{int(arr[index])}"
+                )
+        return arr.astype(np.int8, copy=False)
+
+    if arr.dtype == np.bool_:
+        raise ValueError(f"{source} field {field} must be an integer, got bool")
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(
+            f"{source} field {field} must be an integer, got {arr.dtype}"
+        )
+    return arr.astype(np.int32, copy=False)
 
 
 def _normalize_integer_sequence(
@@ -370,9 +434,17 @@ def _validate_options(
 _TASK_DATASET = None
 
 
-def _init_task_worker(dataset):
+def _init_task_worker(dataset_source):
     global _TASK_DATASET
-    _TASK_DATASET = dataset
+    if isinstance(dataset_source, str):
+        # The tokenization cache is an Arrow file on disk: each worker
+        # memory-maps it directly instead of receiving a pickled copy of the
+        # whole processed dataset through the spawn pipe.
+        import datasets
+
+        _TASK_DATASET = datasets.Dataset.from_file(dataset_source)
+    else:
+        _TASK_DATASET = dataset_source
 
 
 def _build_task_batch(bounds, max_length, min_loss_tokens):
@@ -390,7 +462,7 @@ def _build_task_batch(bounds, max_length, min_loss_tokens):
 
 
 def _materialize_dataset_parallel(
-    dataset, *, workers, max_length, min_loss_tokens, limit
+    dataset, *, workers, max_length, min_loss_tokens, limit, cache_file=None
 ):
     from collections import deque
     from concurrent.futures import ProcessPoolExecutor
@@ -405,11 +477,14 @@ def _materialize_dataset_parallel(
         "materialize_tasks", total=total, workers=workers
     ) as summary:
         # Spawn avoids inheriting tokenizer threads or an initialized CUDA runtime.
+        # When the Arrow cache file exists, workers memory-map it themselves;
+        # inheriting the dataset object would pickle it once per worker.
+        worker_source = cache_file if cache_file else dataset
         with ProcessPoolExecutor(
             max_workers=workers,
             mp_context=get_context("spawn"),
             initializer=_init_task_worker,
-            initargs=(dataset,),
+            initargs=(worker_source,),
         ) as pool:
             bounds = iter(
                 (i, min(i + batch_size, total)) for i in range(0, total, batch_size)

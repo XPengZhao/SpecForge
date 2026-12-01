@@ -176,11 +176,19 @@ class SGLangServerCaptureAdapter:
     def _sample_id(self, task: PromptTask) -> str:
         return f"{self.run_id}:{task.task_id}"
 
+    @staticmethod
+    def _payload_list(value: Any) -> list:
+        """Task payloads carry compact numpy arrays; the JSON boundary needs
+        plain lists of ints (``list(ndarray)`` would leak numpy scalars)."""
+        return value.tolist() if hasattr(value, "tolist") else list(value)
+
     def _request_inputs(self, tasks: List[PromptTask]) -> Dict[str, Any]:
         """Build only model-input fields, keeping transport keys runtime-owned."""
 
         if self.request_input_adapter is None:
-            return {"input_ids": [list(task.payload["input_ids"]) for task in tasks]}
+            return {
+                "input_ids": [self._payload_list(task.payload["input_ids"]) for task in tasks]
+            }
         request_inputs = self.request_input_adapter.build_request_inputs(tasks)
         if not isinstance(request_inputs, Mapping):
             raise TypeError(
@@ -200,7 +208,7 @@ class SGLangServerCaptureAdapter:
         return dict(request_inputs)
 
     def _spec_capture_payload(self, task: PromptTask) -> Dict[str, Any]:
-        input_ids = list(task.payload["input_ids"])
+        input_ids = self._payload_list(task.payload["input_ids"])
         length = len(input_ids)
         features: Dict[str, str] = {}
         if self.schema.aux_feature is not None:
@@ -217,7 +225,7 @@ class SGLangServerCaptureAdapter:
                         f"task {task.task_id}: required capture payload "
                         f"{payload_key!r} is missing"
                     )
-                data = list(task.payload[payload_key])
+                data = self._payload_list(task.payload[payload_key])
             if len(data) != length:
                 raise ValueError(
                     f"task {task.task_id}: payload {payload_key!r} length "

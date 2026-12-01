@@ -55,7 +55,7 @@ class TestPreparePromptTasks(unittest.TestCase):
             )
 
         self.assertEqual(len(prompts), 2)
-        self.assertEqual(prompts[1]["payload"]["input_ids"], [3, 4])
+        self.assertEqual(prompts[1]["payload"]["input_ids"].tolist(), [3, 4])
 
     def test_pre_tokenized_path_truncates_filters_and_caps(self):
         records = [
@@ -82,7 +82,15 @@ class TestPreparePromptTasks(unittest.TestCase):
             )
 
         self.assertEqual(
-            prompts,
+            [
+                {
+                    "payload": {
+                        "input_ids": task["payload"]["input_ids"].tolist(),
+                        "loss_mask": task["payload"]["loss_mask"].tolist(),
+                    }
+                }
+                for task in prompts
+            ],
             [
                 {"payload": {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]}},
                 {"payload": {"input_ids": [7, 8], "loss_mask": [1, 1]}},
@@ -145,7 +153,15 @@ class TestPreparePromptTasks(unittest.TestCase):
                 )
 
         self.assertEqual(
-            prompts,
+            [
+                {
+                    "payload": {
+                        "input_ids": task["payload"]["input_ids"].tolist(),
+                        "loss_mask": task["payload"]["loss_mask"].tolist(),
+                    }
+                }
+                for task in prompts
+            ],
             [
                 {
                     "payload": {
@@ -210,6 +226,68 @@ class TestPreparePromptTasks(unittest.TestCase):
                     cache_key=None,
                     num_proc=1,
                 )
+
+
+
+    def test_parallel_workers_load_arrow_cache_file(self):
+        """Spawn workers memory-map the Arrow cache file instead of receiving
+        a pickled dataset, and payloads stay numpy across the queue."""
+        import importlib.util
+
+        import numpy as np
+
+        if importlib.util.find_spec("datasets") is None:
+            self.skipTest("datasets package not installed")
+        import datasets as real_datasets
+        if not hasattr(real_datasets, "Dataset"):
+            # A repo-local `datasets/` folder can shadow the real package.
+            self.skipTest("datasets package not importable")
+
+        records = [
+            {"input_ids": [1, 2, 3, 4], "loss_mask": [1, 1, 0, 1]},
+            {"input_ids": [5, 6, 7], "loss_mask": [1, 1, 1]},
+            {"input_ids": [8, 9], "loss_mask": [1, 0]},
+        ]
+        table = real_datasets.Dataset.from_dict(
+            {
+                "input_ids": [r["input_ids"] for r in records],
+                "loss_mask": [r["loss_mask"] for r in records],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = os.path.join(tmp_dir, "cache-key.pkl")
+            table.to_file(cache_file)
+            raw_rows = [
+                {"conversations": [{"role": "user", "content": f"row {i}"}]}
+                for i in range(len(records))
+            ]
+            path = os.path.join(tmp_dir, "raw.jsonl")
+            _write_jsonl(path, raw_rows)
+
+            fake_preprocessing = types.ModuleType("specforge.data.preprocessing")
+            fake_preprocessing.build_eagle3_dataset = lambda **kwargs: table
+            with patch.dict(
+                sys.modules, {"specforge.data.preprocessing": fake_preprocessing}
+            ):
+                prompts = prepare_prompt_tasks(
+                    path,
+                    tokenizer="tokenizer",
+                    chat_template="t",
+                    max_length=8,
+                    is_preformatted=False,
+                    train_only_last_turn=False,
+                    cache_dir=tmp_dir,
+                    cache_key="cache-key",
+                    num_proc=1,
+                    prompt_build_num_proc=2,
+                    min_loss_tokens=1,
+                )
+        self.assertEqual(len(prompts), 3)
+        for prompt, record in zip(prompts, records):
+            payload = prompt["payload"]
+            self.assertIsInstance(payload["input_ids"], np.ndarray)
+            self.assertEqual(payload["input_ids"].tolist(), record["input_ids"])
+            self.assertEqual(payload["loss_mask"].tolist(), record["loss_mask"])
 
 
 if __name__ == "__main__":
