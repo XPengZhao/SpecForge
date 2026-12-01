@@ -1,7 +1,5 @@
 import hashlib
-import importlib.util
 import sqlite3
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,9 +13,7 @@ from specforge.export.checkpoint_io import materialize_draft
 
 
 def fixture(tmp_path):
-    spec = importlib.util.spec_from_file_location('builder', Path(__file__).parents[2] / 'scripts/build_cstm_table.py')
-    builder = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(builder)
+    from specforge.training import cstm_builder as builder
     rows = [dict(input_ids=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], loss_mask=[0, 0] + [1]*10)] * 2
     with sqlite3.connect(':memory:') as db:
         builder.count_transitions(rows, db, 23)

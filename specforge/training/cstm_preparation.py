@@ -33,11 +33,11 @@ def atomic_json(path, value):
     os.replace(temporary, path)
 
 
-def cached_table(rows_factory, directory, options, vocab_size):
+def cached_table(rows_factory, directory, options, vocab_size, *, num_proc=1):
     """The lock and atomic rename make concurrent launches share a complete table."""
     import torch
     from filelock import FileLock
-    from specforge.training.cstm_builder import count_transitions, select_table
+    from specforge.training.cstm_builder import count_transitions_parallel, select_table
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -47,7 +47,7 @@ def cached_table(rows_factory, directory, options, vocab_size):
             print(f"CSTM: building candidate table in {directory}", flush=True)
             with tempfile.TemporaryDirectory(dir=directory) as work:
                 with sqlite3.connect(Path(work) / "counts.sqlite") as db:
-                    count_transitions(rows_factory(), db, vocab_size)
+                    count_transitions_parallel(rows_factory(), db, vocab_size, num_proc=num_proc, work_dir=work)
                     table = select_table(db, options.get("entries_per_order", 1300000),
                                          options["candidate_count"], options.get("min_count", 2), vocab_size)
                 if len(table["keys2"]) + len(table["keys3"]) == 0:
@@ -129,7 +129,8 @@ def prepare_cstm_run(cfg, algorithm):
             def rows():
                 prompts = _prepare_prompts(cfg, tokenizer, algorithm=algorithm, draft_config=draft_config)
                 return (prompt["payload"] for prompt in prompts)
-            path = cached_table(rows, Path(cfg.data.cache_dir) / "cstm" / key, options, config["vocab_size"])
+            path = cached_table(rows, Path(cfg.data.cache_dir) / "cstm" / key, options, config["vocab_size"],
+                                num_proc=cfg.data.cstm_count_num_proc)
         table = torch.load(path, map_location="cpu", weights_only=True)
         if table["vocab_size"] != config["vocab_size"] or table["token_ids"].shape[1] != options["candidate_count"]:
             raise ValueError("CSTM table vocabulary/candidate_count mismatch")

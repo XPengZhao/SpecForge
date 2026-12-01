@@ -7,13 +7,14 @@ import json
 import sqlite3
 from pathlib import Path
 
-import torch
 
 
-from specforge.training.cstm_builder import count_transitions, select_table
+from specforge.training.cstm_builder import count_transitions_parallel, select_table
 
 
 def main():
+    import torch
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-path", required=True)
     parser.add_argument("--tokenizer-path", required=True)
@@ -23,6 +24,7 @@ def main():
     parser.add_argument("--cache-key", required=True)
     parser.add_argument("--max-length", type=int, default=4096)
     parser.add_argument("--num-proc", type=int, default=32)
+    parser.add_argument("--count-num-proc", type=int, default=16)
     parser.add_argument("--chat-template", default="qwen")
     parser.add_argument("--train-only-last-turn", action="store_true")
     parser.add_argument("--entries-per-order", type=int, default=1300000)
@@ -30,7 +32,7 @@ def main():
     parser.add_argument("--query-rank", type=int, default=16)
     parser.add_argument("--min-count", type=int, default=2)
     args = parser.parse_args()
-    if min(args.entries_per_order, args.candidate_count, args.query_rank, args.min_count) < 1:
+    if min(args.entries_per_order, args.candidate_count, args.query_rank, args.min_count, args.count_num_proc) < 1:
         parser.error("table dimensions and min-count must be positive")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     from datasets import load_dataset
@@ -49,7 +51,8 @@ def main():
         is_preformatted=False,
     ).with_format("numpy", columns=["input_ids", "loss_mask"])
     with sqlite3.connect(args.output_dir / "counts.sqlite") as db:
-        count_transitions(rows, db, config["vocab_size"])
+        count_transitions_parallel(rows, db, config["vocab_size"],
+                                   num_proc=args.count_num_proc, work_dir=args.output_dir)
         table = select_table(db, args.entries_per_order, args.candidate_count,
                              args.min_count, config["vocab_size"])
     if not table["keys2"].numel() and not table["keys3"].numel():

@@ -128,6 +128,7 @@ class DataConfig(StrictConfigModel):
     build_dataset_num_proc: int = Field(default=8, gt=0)
     #: Processes constructing online tasks from the tokenized Arrow dataset.
     prompt_build_num_proc: int = Field(default=1, gt=0)
+    cstm_count_num_proc: int = Field(default=16, gt=0)
     #: Ordered background feature-loader workers. ``None`` preserves the
     #: former strategy defaults (EAGLE/P-EAGLE=4, DFlash-family=8).
     dataloader_num_workers: Optional[int] = Field(default=None, ge=0)

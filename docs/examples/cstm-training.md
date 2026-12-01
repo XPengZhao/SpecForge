@@ -24,6 +24,14 @@ model.draft_model_config=configs/qwen3-4b-dspark-cstm.json
 
 缓存键包含数据内容摘要、tokenizer、预处理设置和建表参数。相同设置复用候选表；变更数据或参数后重新建表。并发启动使用文件锁，建表完成后原子发布，失败不会留下可被误用的半张表。首次统计可能耗时较长，需要预留 CPU、内存和磁盘空间。
 
+计数默认使用 16 个进程，可通过启动参数调整：
+
+```bash
+data.cstm_count_num_proc=32
+```
+
+设为 `1` 使用串行路径。该参数独立于 tokenize 的 `data.build_dataset_num_proc`。各进程独立统计，合并完整频次后统一执行频次门槛与 Top-K，候选及并列排序与串行一致。日志分别显示 `Counted` 和分片合并进度。进程数不进入缓存键，已有候选表无需重建。独立脚本对应 `--count-num-proc`。
+
 固定 JSON 中的 `entries_per_order`、`min_count`、`candidate_count`、`query_rank` 可调整。实际条目数和表校验值由程序填写，无需手动管理。
 
 ### 联合训练
