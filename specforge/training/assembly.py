@@ -574,6 +574,8 @@ def _common_launch_kwargs(
         eval_interval=t.eval_interval,
         max_checkpoints=t.max_checkpoints,
         overwrite_checkpoints=t.overwrite_checkpoints,
+        temp_save_interval=t.temp_save_interval,
+        temp_keep=t.temp_keep,
         logger=logger,
         log_interval=t.log_interval,
         strategy_kwargs=bundle.strategy_kwargs,

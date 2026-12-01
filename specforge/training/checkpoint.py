@@ -57,6 +57,7 @@ class CheckpointManager:
         *,
         max_checkpoints: int = 0,
         overwrite_checkpoints: bool = False,
+        temp_keep: int = 2,
         best_metric: str = "eval/simulated_acc_len",
         best_min_delta: float = 0.0,
     ) -> None:
@@ -64,6 +65,7 @@ class CheckpointManager:
         self.run_id = run_id
         self.max_checkpoints = max_checkpoints
         self.overwrite_checkpoints = overwrite_checkpoints
+        self.temp_keep = temp_keep
         self.best_metric = best_metric
         self.best_min_delta = best_min_delta
         self.best_score: Optional[float] = None
@@ -71,8 +73,9 @@ class CheckpointManager:
         self._load_best_meta()
 
     # -- layout ------------------------------------------------------------
-    def checkpoint_dir(self, step: int) -> str:
-        return os.path.join(self.output_dir, f"{self.run_id}-step{step}")
+    def checkpoint_dir(self, step: int, *, temp: bool = False) -> str:
+        marker = "temp-step" if temp else "step"
+        return os.path.join(self.output_dir, f"{self.run_id}-{marker}{step}")
 
     def _state_path(self, ckpt_dir: str) -> str:
         return os.path.join(ckpt_dir, STATE_FILE)
@@ -93,14 +96,17 @@ class CheckpointManager:
         *,
         rank_state: Optional[Dict[str, Any]] = None,
         eval_metrics: Optional[Dict[str, Any]] = None,
+        temp: bool = False,
     ) -> str:
         """Stage a complete checkpoint, replacing only this step if opted in.
 
         Backfills never invalidate later steps. Each save records evaluation
         metadata bound to this version of the weights, including an unscored
         marker when no evaluation ran. Collective: failures reach every rank.
+        Temp saves write the identical payload to ``{run_id}-temp-step{N}``
+        and rotate by ``temp_keep`` instead of the durable policy.
         """
-        ckpt_dir = self.checkpoint_dir(step)
+        ckpt_dir = self.checkpoint_dir(step, temp=temp)
         rank = self._rank()
         t0 = time.monotonic()
         _pfx = f"[ckpt step={step} rank={rank}]"
@@ -160,7 +166,10 @@ class CheckpointManager:
                 self._commit_staged(staging_dir, ckpt_dir)
                 self._load_best_meta()
                 self._publish_best(self._best_record)
-                self._rotate(keep_step=step)
+                if temp:
+                    self._rotate_temp(keep_step=step)
+                else:
+                    self._rotate(keep_step=step)
                 latest = self.latest_dir()
                 if latest is not None:
                     self._point(f"{self.run_id}-latest", latest)
@@ -330,7 +339,18 @@ class CheckpointManager:
     # -- load --------------------------------------------------------------
     def load(self, step: Optional[int] = None, *, map_location="cpu") -> Dict[str, Any]:
         """Load a checkpoint's shared state dict (``latest`` when ``step`` is None)."""
-        target = self.checkpoint_dir(step) if step is not None else self.latest_dir()
+        if step is not None:
+            durable = self.checkpoint_dir(step)
+            temp = self.checkpoint_dir(step, temp=True)
+            target = (
+                durable
+                if os.path.isfile(self._state_path(durable))
+                else temp
+                if os.path.isfile(self._state_path(temp))
+                else durable
+            )
+        else:
+            target = self.latest_dir()
         if target is None:
             raise FileNotFoundError(f"no checkpoint to load under {self.output_dir}")
         return torch.load(
@@ -434,12 +454,16 @@ class CheckpointManager:
             )
 
         by_run: Dict[str, list[Tuple[int, str]]] = {}
-        pattern = re.compile(r"^(.+)-step(\d+)$")
+        # A run may carry temp checkpoints ({run_id}-temp-step{N}); group them
+        # into the same lineage and prefer the durable copy on a step tie.
+        pattern = re.compile(r"^(?P<run>.+?)(?:-temp)?-step(\d+)$")
         for candidate in glob.glob(os.path.join(glob.escape(path), "*-step*")):
             match = pattern.match(os.path.basename(candidate))
             if match and os.path.isfile(os.path.join(candidate, STATE_FILE)):
-                by_run.setdefault(match.group(1), []).append(
-                    (int(match.group(2)), candidate)
+                run_id = match.group("run")
+                is_temp = "-temp-step" in os.path.basename(candidate)
+                by_run.setdefault(run_id, []).append(
+                    (int(match.group(2)), 1 if is_temp else 0, candidate)
                 )
         if not by_run:
             raise FileNotFoundError(f"no complete checkpoint found under {path}")
@@ -449,12 +473,21 @@ class CheckpointManager:
                 f"{sorted(by_run)}; select one checkpoint explicitly"
             )
         candidates = next(iter(by_run.values()))
-        return max(candidates, key=lambda item: item[0])[1]
+        # Same step present as both durable and temp: the durable copy wins.
+        return max(candidates, key=lambda item: (item[0], -item[1]))[2]
 
     def latest_dir(self) -> Optional[str]:
-        """Directory of the newest complete checkpoint, or None."""
+        """Directory of the newest complete checkpoint (temp included), or None."""
         step = self._max_step_on_disk()
-        return self.checkpoint_dir(step) if step is not None else None
+        if step is None:
+            return None
+        durable = self.checkpoint_dir(step)
+        if os.path.isfile(self._state_path(durable)):
+            return durable
+        temp = self.checkpoint_dir(step, temp=True)
+        if os.path.isfile(self._state_path(temp)):
+            return temp
+        return None
 
     # -- internals ---------------------------------------------------------
     @staticmethod
@@ -545,8 +578,36 @@ class CheckpointManager:
             if os.path.isfile(self._state_path(path)):
                 yield step, path
 
+    def _temp_step_dirs(self) -> Iterator[Tuple[int, str]]:
+        pat = re.compile(rf"^{re.escape(self.run_id)}-temp-step(\d+)$")
+        pattern = os.path.join(
+            glob.escape(self.output_dir), f"{glob.escape(self.run_id)}-temp-step*"
+        )
+        for path in glob.glob(pattern):
+            m = pat.match(os.path.basename(path))
+            if m and os.path.isdir(path) and not os.path.islink(path):
+                yield int(m.group(1)), path
+
+    def _temp_checkpoints(self) -> Iterator[Tuple[int, str]]:
+        for step, path in self._temp_step_dirs():
+            if os.path.isfile(self._state_path(path)):
+                yield step, path
+
+    def _rotate_temp(self, keep_step: int) -> None:
+        if self.temp_keep <= 0:
+            return
+        dirs = sorted(self._temp_checkpoints())
+        for step, path in dirs[: -self.temp_keep]:
+            if step == keep_step:
+                continue
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                logger.warning("temp rotation could not remove %s: %s", path, exc)
+
     def _max_step_on_disk(self) -> Optional[int]:
         steps = [step for step, _ in self._all_checkpoints()]
+        steps += [step for step, _ in self._temp_checkpoints()]
         return max(steps) if steps else None
 
 

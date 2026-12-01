@@ -525,6 +525,40 @@ class TestEvalMetricsFlow(unittest.TestCase):
         self.assertIn("eval/avg_acc", ctrl.last_metrics)
         self.assertIn("loss", ctrl.last_metrics)
 
+    def test_best_step_on_temp_cadence_saves_durable(self):
+        from specforge.training.checkpoint import CheckpointManager
+
+        strat = FakeStrategy()
+        backend = FakeBackend(strat.model)
+        core = TrainerCore(strat, backend, accumulation_steps=1)
+        with tempfile.TemporaryDirectory() as d:
+            ctrl = TrainerController(
+                core,
+                run_id="r",
+                output_dir=d,
+                max_steps=2,
+                num_epochs=1,
+                eval_interval=1,
+                eval_data_factory=lambda: [_batch()],
+                log_interval=50,
+                temp_save_interval=1,
+                checkpoint_manager=CheckpointManager(d, "r", best_metric="eval/avg_acc"),
+            )
+            # Step 1 improves the (empty) best on a temp-cadence step: the
+            # save must be durable, or update_best would reject the missing
+            # durable directory.
+            ctrl.fit([_batch() for _ in range(3)])
+            mgr = ctrl._checkpoint_manager()
+            durable_steps = sorted(step for step, _ in mgr._all_checkpoints())
+            temp_steps = sorted(step for step, _ in mgr._temp_checkpoints())
+            self.assertIn(1, durable_steps)
+            self.assertIn(2, temp_steps)
+            best_link = os.path.join(d, "r-best")
+            self.assertTrue(os.path.islink(best_link))
+            self.assertTrue(
+                os.path.isfile(os.path.join(os.path.realpath(best_link), "training_state.pt"))
+            )
+
     def test_each_interval_gets_a_fresh_managed_eval_stream(self):
         events = []
 

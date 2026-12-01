@@ -549,6 +549,13 @@ class TrainingConfig(StrictConfigModel):
     log_interval: int = Field(default=50, gt=0)
     #: CheckpointManager rotation: keep the newest N checkpoints (0 = keep all).
     max_checkpoints: int = Field(default=0, ge=0)
+    #: Frequent temp checkpoints: full, resume-identical saves on a denser
+    #: cadence than save_interval, with only the newest ``temp_keep`` kept on
+    #: disk. Steps that coincide with save_interval save only the durable
+    #: copy. 0 disables.
+    temp_save_interval: int = Field(default=0, ge=0)
+    #: Newest N temp checkpoints kept between rotations.
+    temp_keep: int = Field(default=2, ge=1)
     #: Explicitly replace an existing checkpoint at the same step; later
     #: checkpoints are never invalidated by a backfill.
     overwrite_checkpoints: bool = False
