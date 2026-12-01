@@ -113,6 +113,8 @@ class Trainer:
         checkpoint_extra: Optional[dict] = None,
         max_checkpoints: int = 0,
         overwrite_checkpoints: bool = False,
+        temp_save_interval: int = 0,
+        temp_keep: int = 2,
         tp_size: int = 1,
         sp_ulysses_size: int = 1,
         sp_ring_size: int = 1,
@@ -494,6 +496,7 @@ class Trainer:
             max_steps=max_steps,
             total_steps=effective_total_steps,
             save_interval=save_interval,
+            temp_save_interval=temp_save_interval,
             eval_interval=eval_interval,
             eval_data_factory=eval_data_factory,
             log_interval=log_interval,
@@ -502,6 +505,7 @@ class Trainer:
             checkpoint_manager=CheckpointManager(
                 output_dir, run_id, max_checkpoints=max_checkpoints,
                 overwrite_checkpoints=overwrite_checkpoints,
+                temp_keep=temp_keep,
             ),
             checkpoint_extra=persisted_contract,
             start_step=resume["global_step"] if resume else 0,
@@ -525,6 +529,7 @@ class Trainer:
         self.batch_size = batch_size
         self.max_steps = max_steps
         self.max_checkpoints = max_checkpoints
+        self.temp_save_interval = temp_save_interval
         self.dataflow_controller = controller
         self.trainer_id = trainer_id
         self.backend = backend

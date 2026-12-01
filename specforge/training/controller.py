@@ -372,6 +372,7 @@ class TrainerController:
         run_id: str,
         output_dir: str = "./output",
         save_interval: int = 0,
+        temp_save_interval: int = 0,
         eval_interval: int = 0,
         eval_data_factory: Optional[
             Callable[[], Optional[Iterable[TrainBatch]]]
@@ -401,6 +402,7 @@ class TrainerController:
         self.run_id = run_id
         self.output_dir = output_dir
         self.save_interval = save_interval
+        self.temp_save_interval = temp_save_interval
         self.eval_interval = eval_interval
         self.eval_data_factory = eval_data_factory
         self._last_eval_step: Optional[int] = None
@@ -626,11 +628,25 @@ class TrainerController:
                 interval_hit = bool(
                     self.save_interval and self.global_step % self.save_interval == 0
                 )
+                # Temp saves cover the gaps between durable saves; a step that
+                # already saves durably never needs a temp copy.
+                temp_hit = bool(
+                    not interval_hit
+                    and self.temp_save_interval
+                    and self.global_step % self.temp_save_interval == 0
+                )
                 is_best = bool(
                     eval_metrics and self._checkpoint_manager().is_better(eval_metrics)
                 )
-                if interval_hit or is_best:
-                    self.save_checkpoint(self.global_step, eval_metrics=eval_metrics)
+                if interval_hit or temp_hit or is_best:
+                    # Best-checkpoint steps always save durably: the
+                    # {run_id}-best pointer targets the durable directory, and
+                    # a temp save there would leave it dangling.
+                    self.save_checkpoint(
+                        self.global_step,
+                        eval_metrics=eval_metrics,
+                        temp=temp_hit and not is_best,
+                    )
                 if is_best:
                     self._checkpoint_manager().update_best(
                         self.global_step, eval_metrics
@@ -736,7 +752,11 @@ class TrainerController:
         return self._checkpoint_mgr
 
     def save_checkpoint(
-        self, step: int, *, eval_metrics: Optional[Dict[str, Any]] = None
+        self,
+        step: int,
+        *,
+        eval_metrics: Optional[Dict[str, Any]] = None,
+        temp: bool = False,
     ) -> Checkpoint:
         # Final/manual saves may follow evaluation outside the periodic-save
         # branch. Never attach a previous step's score to the current weights.
@@ -778,6 +798,7 @@ class TrainerController:
             shared,
             step,
             eval_metrics=eval_metrics,
+            temp=temp,
             rank_state={
                 "optimizer": None if replicated_optimizer else full["optimizer"],
                 "rng": full["rng"],

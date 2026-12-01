@@ -598,3 +598,63 @@ class TestDistributedSaveAndResume(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestTempCheckpoints(unittest.TestCase):
+    def _temps(self, mgr):
+        return sorted(step for step, _ in mgr._temp_checkpoints())
+
+    def test_temp_rotation_keeps_newest_and_spares_durable(self):
+        out = tempfile.mkdtemp(prefix="ckpt_temp_")
+        mgr = _mgr(out, temp_keep=2)
+        for step in (100, 200, 300):
+            mgr.save(_state(step), step)
+        for step in (60, 120, 180, 240):
+            mgr.save(_state(step), step, temp=True)
+        self.assertEqual(_steps(mgr), [100, 200, 300])
+        self.assertEqual(self._temps(mgr), [180, 240])
+        self.assertEqual(
+            os.path.realpath(mgr.latest_dir()),
+            os.path.realpath(mgr.checkpoint_dir(300)),
+        )
+
+    def test_temp_save_moves_latest_pointer_forward(self):
+        from specforge.training.checkpoint import CheckpointManager
+
+        out = tempfile.mkdtemp(prefix="ckpt_temp_")
+        mgr = _mgr(out, temp_keep=2)
+        mgr.save(_state(100, world_size=1), 100, rank_state={"optimizer": {}})
+        mgr.save(
+            _state(140, world_size=1), 140, temp=True, rank_state={"optimizer": {}}
+        )
+        self.assertEqual(
+            os.path.realpath(mgr.latest_dir()),
+            os.path.realpath(mgr.checkpoint_dir(140, temp=True)),
+        )
+        state = CheckpointManager.read_resume_state(out)
+        self.assertEqual(state["global_step"], 140)
+
+    def test_resume_root_groups_temp_with_durable(self):
+        from specforge.training.checkpoint import CheckpointManager
+
+        out = tempfile.mkdtemp(prefix="ckpt_temp_")
+        mgr = _mgr(out, temp_keep=5)
+        mgr.save(_state(200, world_size=1), 200, rank_state={"optimizer": {}})
+        mgr.save(
+            _state(260, world_size=1), 260, temp=True, rank_state={"optimizer": {}}
+        )
+        # No -latest pointer: the no-symlink fallback must treat the temp
+        # directory as part of the same run, not a separate lineage.
+        os.remove(os.path.join(out, "run-latest"))
+        state = CheckpointManager.read_resume_state(out)
+        self.assertEqual(state["global_step"], 260)
+
+    def test_durable_rotation_ignores_temp_dirs(self):
+        out = tempfile.mkdtemp(prefix="ckpt_temp_")
+        mgr = _mgr(out, max_checkpoints=2, temp_keep=2)
+        for step in (10, 20, 30):
+            mgr.save(_state(step), step)
+        for step in (12, 22):
+            mgr.save(_state(step), step, temp=True)
+        self.assertEqual(_steps(mgr), [20, 30])
+        self.assertEqual(self._temps(mgr), [12, 22])
