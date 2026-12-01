@@ -63,6 +63,45 @@ def _mooncake_available() -> bool:
     return importlib.util.find_spec("mooncake.store") is not None
 
 
+class TestBatchCaptureCopies(unittest.TestCase):
+    @unittest.skipUnless(CUDA, "requires CUDA and patched SGLang")
+    def test_batch_copy_matches_sync_after_source_reuse(self):
+        from unittest.mock import patch
+        if importlib.util.find_spec("sglang") is None or not _patched_sglang():
+            self.skipTest("requires patched SGLang")
+        from sglang.srt import spec_capture_sink as sink
+        from sglang.srt.managers.utils import GenerationBatchResult
+        from types import SimpleNamespace
+
+        lengths = [5, 1, 13]
+        rows = sum(lengths)
+        expected = [torch.arange(rows * width).reshape(rows, width).to(torch.bfloat16)
+                    for width in (48, 8)]
+        producer = torch.cuda.Stream()
+        for sync, budget, pinned in [("0", 1 << 20, True), ("1", 1 << 20, False),
+                                     ("0", 1, False)]:
+            with self.subTest(sync=sync, budget=budget), patch.dict(
+                os.environ, SPEC_CAPTURE_SYNC_COPY=sync
+            ), patch.object(sink, "_STAGING", sink.CaptureStaging(budget)):
+                with torch.cuda.stream(producer):
+                    sources = [tensor.cuda() for tensor in expected]
+                    output = SimpleNamespace(hidden_states=sources[0], last_hidden_states=sources[1])
+                    result = GenerationBatchResult(
+                        logits_output=output, next_token_ids=torch.zeros(3, device="cuda"),
+                        copy_done=torch.cuda.Event(), spec_capture_only=True, spec_capture_writer=True,
+                    )
+                    result.copy_to_cpu(return_logprob=False)
+                    for src in sources:
+                        src.fill_(-1)  # simulate the next forward reusing static storage
+                result.copy_done.synchronize()
+                for actual, reference in zip((output.hidden_states, output.last_hidden_states), expected):
+                    self.assertEqual(actual.device.type, "cpu")
+                    if pinned:
+                        self.assertTrue(actual.is_pinned())
+                    for sample, target in zip(actual.split(lengths), reference.split(lengths)):
+                        self.assertTrue(torch.equal(sample.view(torch.uint8), target.view(torch.uint8)))
+
+
 @unittest.skipUnless(
     CUDA and ENABLED,
     "server-capture gate: set SPECFORGE_RUN_SERVER_CAPTURE_TESTS=1 (GPU)",

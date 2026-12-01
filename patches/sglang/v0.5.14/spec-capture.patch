@@ -134,7 +134,7 @@ index f1dc81d17..a93a466b7 100755
          # extra key for classifying the request (e.g. cache_salt)
          if lora_id is not None:
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index abba37441..701ee170e 100644
+index abba37441..908e3d45d 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -576,6 +576,25 @@ class Scheduler(
@@ -171,41 +171,38 @@ index abba37441..701ee170e 100644
              )
              req.tokenizer = self.tokenizer
  
+@@ -3209,6 +3229,15 @@ class Scheduler(
+                                 batch_result.extra_keep_alive_refs
+                             )
+                         # FIXME(lsyin): maybe move this to forward_batch_generation
++                        # Classify the submitted batch here, including delayed sampling.
++                        batch_result.spec_capture_only = (
++                            self.server_args.enable_spec_capture
++                            and batch.forward_mode == ForwardMode.EXTEND
++                            and bool(batch.reqs)
++                            and all(r.spec_capture is not None and r.sampling_params.max_new_tokens == 1
++                                    for r in batch.reqs)
++                        )
++                        batch_result.spec_capture_writer = self.ps.attn_tp_rank == 0
+                         batch_result.copy_done = self.device_module.Event()
+                         if batch_result.delay_sample_func is None:
+                             stash_payload = (
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index a9d5f0c28..5fef350af 100644
+index a9d5f0c28..eb6093051 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 +++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-@@ -58,6 +58,29 @@ if TYPE_CHECKING:
- logger = logging.getLogger(__name__)
- 
- 
-+def _stage_capture_slice(staging, gpu_slice: torch.Tensor):
-+    """Stage one capture slice asynchronously, or copy it synchronously.
-+
-+    A staging failure (for example pinned-memory pressure) degrades to the
-+    original synchronous pageable copy for this slice only; both paths
-+    produce the same bytes.
-+    """
-+    if staging is not None:
-+        try:
-+            staged = staging.stage(gpu_slice)
-+        except Exception as exc:
-+            logger.warning(
-+                "spec-capture async staging failed (%s); copying synchronously",
-+                exc,
-+            )
-+        else:
-+            if staged is not None:
-+                return staged
-+    # ``.cpu()`` on a CUDA tensor already materializes a fresh host tensor;
-+    # no additional clone is needed.
-+    return gpu_slice.cpu()
-+
-+
- @dataclass(kw_only=True, slots=True, frozen=True)
- class SchedulerBatchResultProcessor:
-     is_generation: bool
-@@ -257,6 +280,18 @@ class SchedulerBatchResultProcessor:
+@@ -219,6 +219,10 @@ class SchedulerBatchResultProcessor:
+                 if (
+                     req.finished() and req.inflight_middle_chunks <= 0
+                 ) or req.is_retracted:
++                    if result.spec_capture_only:
++                        # The forward included this request even if it was cancelled
++                        # before CPU processing. Its packed rows still occupy space.
++                        hidden_state_offset += len(req.origin_input_ids)
+                     # Decode req in a mixed batch, or a retracted req. Keep an
+                     # aborted middle chunk in the chunked branch long enough to
+                     # drain its accounting without streaming it.
+@@ -257,6 +261,18 @@ class SchedulerBatchResultProcessor:
                          )
  
                      if (
@@ -224,7 +221,7 @@ index a9d5f0c28..5fef350af 100644
                          req.return_hidden_states
                          and logits_output.hidden_states is not None
                      ):
-@@ -462,6 +497,125 @@ class SchedulerBatchResultProcessor:
+@@ -462,6 +478,61 @@ class SchedulerBatchResultProcessor:
                      f"Placeholder zeros would be appended to output_ids."
                  )
  
@@ -235,33 +232,14 @@ index a9d5f0c28..5fef350af 100644
 +        logits_output: LogitsProcessorOutput,
 +        hidden_state_offset: int,
 +    ) -> int:
-+        """Capture this chunk's hidden rows for the Mooncake sink.
-+
-+        Same offset arithmetic as ``_append_prefill_hidden_states`` but keeps
-+        tensor slices (aux concat in ``hidden_states``, post-norm last in
-+        ``last_hidden_states``) rather than the JSON-able response payload.
-+
-+        On the sink-writing attention-TP rank the slices are staged with one
-+        async pinned D2H copy per tensor (``CaptureStaging``) instead of the
-+        synchronous pageable copy that stalls the scheduler loop; other ranks
-+        skip the copy entirely because they never sink. The staged copy is
-+        bitwise identical to ``.cpu()``; the sink waits on the staging event
-+        before reading.
-+        """
++        """Select this request's rows; overlap capture batches are already on CPU."""
 +        start = hidden_state_offset
 +        end = start + len(req.origin_input_ids)
 +        if self.output_streamer.ps.attn_tp_rank == 0:
-+            from sglang.srt import spec_capture_sink
-+
-+            staging = spec_capture_sink.get_staging()
-+            req.spec_capture_aux.append(
-+                _stage_capture_slice(staging, logits_output.hidden_states[start:end])
-+            )
++            req.spec_capture_aux.append(logits_output.hidden_states[start:end].cpu())
 +            if logits_output.last_hidden_states is not None:
 +                req.spec_capture_last_hidden.append(
-+                    _stage_capture_slice(
-+                        staging, logits_output.last_hidden_states[start:end]
-+                    )
++                    logits_output.last_hidden_states[start:end].cpu()
 +                )
 +        return end
 +
@@ -273,41 +251,21 @@ index a9d5f0c28..5fef350af 100644
 +        returned to the client via the dedicated ``spec_capture`` output field
 +        (a per-request channel, unlike per-token ``customized_info``).
 +
-+        Staged copies are waited on and released here; with a single prefill
-+        chunk (the only mode capture allows) the pinned buffer is handed to
-+        the sink directly instead of concatenating a fresh copy.
++        The result's copy_done event has completed before the prefill loop.
 +        """
 +        from sglang.srt import spec_capture_sink
 +
 +        sink = spec_capture_sink.get_sink()
 +        if sink is None or self.output_streamer.ps.attn_tp_rank != 0:
-+            # Nothing this rank can consume: drop staging references so the
-+            # GPU source allocations are not held by lingering requests.
-+            spec_capture_sink.release_staged(req.spec_capture_aux)
-+            spec_capture_sink.release_staged(req.spec_capture_last_hidden)
-+            req.spec_capture_aux = []
-+            req.spec_capture_last_hidden = []
 +            return
-+        staged = any(
-+            isinstance(entry, spec_capture_sink.StagedCapture)
-+            for entry in (*req.spec_capture_aux, *req.spec_capture_last_hidden)
-+        )
-+        if staged:
-+            # One list can be staged while the other fell back to plain
-+            # tensors (per-slice budget or staging failure), so the wait and
-+            # the join must both be type-aware.
-+            for entry in (*req.spec_capture_aux, *req.spec_capture_last_hidden):
-+                if isinstance(entry, spec_capture_sink.StagedCapture):
-+                    entry.wait()
-+            aux = self._join_capture_chunks(req.spec_capture_aux)
-+            last_hidden = self._join_capture_chunks(req.spec_capture_last_hidden)
-+        else:
-+            aux = torch.cat(req.spec_capture_aux, dim=0) if req.spec_capture_aux else None
-+            last_hidden = (
-+                torch.cat(req.spec_capture_last_hidden, dim=0)
-+                if req.spec_capture_last_hidden
-+                else None
-+            )
++
++        def join(chunks):
++            if len(chunks) == 1:
++                return chunks[0]
++            return torch.cat(chunks, dim=0) if chunks else None
++
++        aux = join(req.spec_capture_aux)
++        last_hidden = join(req.spec_capture_last_hidden)
 +        try:
 +            req.spec_capture_result = sink.put_sample(
 +                req.spec_capture, aux=aux, last_hidden=last_hidden
@@ -319,33 +277,8 @@ index a9d5f0c28..5fef350af 100644
 +                "error": str(e),
 +            }
 +        finally:
-+            if staged:
-+                spec_capture_sink.release_staged(req.spec_capture_aux)
-+                spec_capture_sink.release_staged(req.spec_capture_last_hidden)
-+        req.spec_capture_aux = []
-+        req.spec_capture_last_hidden = []
-+
-+    @staticmethod
-+    def _join_capture_chunks(entries: List[Any]) -> Optional[torch.Tensor]:
-+        """Concatenate capture chunk copies; a single chunk is used in place.
-+
-+        Entries may be staged ``StagedCapture`` copies or plain CPU tensors
-+        from the synchronous fallback; both are read after their copy
-+        completed.
-+        """
-+        if not entries:
-+            return None
-+        from sglang.srt import spec_capture_sink
-+
-+        tensors = [
-+            entry.tensor
-+            if isinstance(entry, spec_capture_sink.StagedCapture)
-+            else entry
-+            for entry in entries
-+        ]
-+        if len(tensors) == 1:
-+            return tensors[0]
-+        return torch.cat(tensors, dim=0)
++            req.spec_capture_aux = []
++            req.spec_capture_last_hidden = []
 +
      def _append_prefill_hidden_states(
          self,
@@ -402,6 +335,32 @@ index bf932611a..f0e821ec4 100644
              if getattr(recv_obj, "routed_experts", None):
                  val = recv_obj.routed_experts[i]
                  if val is not None:
+diff --git a/python/sglang/srt/managers/utils.py b/python/sglang/srt/managers/utils.py
+index e9ede57ad..0c8e168f1 100644
+--- a/python/sglang/srt/managers/utils.py
++++ b/python/sglang/srt/managers/utils.py
+@@ -43,5 +43,7 @@ class GenerationBatchResult:
+     # For overlap scheduling
+     copy_done: Optional[torch.cuda.Event] = None
++    spec_capture_only: bool = False
++    spec_capture_writer: bool = False
+     delay_sample_func: Optional[callable] = None
+     future_indices: Optional[torch.Tensor] = None
+     speculative_num_draft_tokens: Optional[int] = None
+@@ -101,7 +103,12 @@ class GenerationBatchResult:
+                     v.to("cpu", non_blocking=True) if torch.is_tensor(v) else v
+                     for v in self.logits_output.next_token_token_ids_logprobs_val
+                 ]
+-        if return_hidden_states and self.logits_output.hidden_states is not None:
++        if self.spec_capture_only:
++            if self.spec_capture_writer:
++                from sglang.srt.spec_capture_sink import copy_capture_batch_to_cpu
++
++                copy_capture_batch_to_cpu(self)
++        elif return_hidden_states and self.logits_output.hidden_states is not None:
+             self.logits_output.hidden_states = self.logits_output.hidden_states.to(
+                 "cpu", non_blocking=True
+             )
 diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
 index 1cff5c983..a5935fa3c 100644
 --- a/python/sglang/srt/model_executor/model_runner.py
@@ -458,10 +417,10 @@ index c7162c16d..d515b3c69 100644
          "Enable returning routed experts of each layer with responses.",
 diff --git a/python/sglang/srt/spec_capture_sink.py b/python/sglang/srt/spec_capture_sink.py
 new file mode 100644
-index 000000000..8a43a7d31
+index 000000000..d50a25650
 --- /dev/null
 +++ b/python/sglang/srt/spec_capture_sink.py
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,311 @@
 +# Copyright 2024 SGLang Team
 +# Licensed under the Apache License, Version 2.0 (the "License");
 +# you may not use this file except in compliance with the License.
@@ -497,6 +456,7 @@ index 000000000..8a43a7d31
 +import logging
 +import os
 +import threading
++import weakref
 +from typing import Any, Dict, List, Optional
 +
 +import torch
@@ -707,136 +667,68 @@ index 000000000..8a43a7d31
 +    return _SINK
 +
 +
-+class StagedCapture:
-+    """One async D2H capture copy staged in pinned host memory.
-+
-+    ``tensor`` (pinned, exact ``rows x width`` shape) becomes readable once
-+    :meth:`wait` returns. ``gpu_ref`` keeps the source allocation alive until
-+    the sink consumed the copy, so the caching allocator cannot recycle the
-+    source buffer while the copy stream is still reading it.
-+    """
-+
-+    __slots__ = ("tensor", "event", "gpu_ref", "_staging", "_nbytes")
-+
-+    def __init__(
-+        self,
-+        tensor: torch.Tensor,
-+        event: Any,
-+        gpu_ref: Any,
-+        staging: Optional["CaptureStaging"] = None,
-+        nbytes: int = 0,
-+    ) -> None:
-+        self.tensor = tensor
-+        self.event = event
-+        self.gpu_ref = gpu_ref
-+        self._staging = staging
-+        self._nbytes = nbytes
-+
-+    def wait(self) -> None:
-+        """Block until the staged copy completed; idempotent."""
-+        if self.event is not None:
-+            self.event.synchronize()
-+            self.event = None
-+
-+    def release(self) -> None:
-+        """Complete the copy, return the staging budget, drop references."""
-+        self.wait()
-+        if self._staging is not None:
-+            self._staging._outstanding -= self._nbytes
-+            self._staging = None
-+        self.gpu_ref = None
-+
-+
-+def release_staged(entries: List[Any]) -> None:
-+    """Release staging references after their copies completed.
-+
-+    Accepts the mixed entry lists kept on ``Req`` (plain CPU tensors from the
-+    synchronous fallback or :class:`StagedCapture` from the async path).
-+    """
-+    for entry in entries:
-+        if isinstance(entry, StagedCapture):
-+            entry.release()
-+
-+
 +class CaptureStaging:
-+    """Async pinned-memory staging for captured GPU slices.
++    """Account for live batch buffers. PyTorch may cache freed pinned pages."""
 +
-+    Replaces the synchronous pageable ``.cpu().clone()`` double copy on the
-+    scheduler's result-processing path: one non-blocking D2H copy per slice
-+    into pinned memory on a dedicated copy stream (PCIe-limited bandwidth
-+    instead of pageable-staging bandwidth), no extra clone, and the sink
-+    reads the pinned buffer in place (``put_from`` consumes it directly).
++    def __init__(self, max_bytes: int):
++        self.max_bytes = max_bytes
++        self.outstanding = 0
++        self.streams = {}
 +
-+    Numerically identical to the synchronous path — the copy is bitwise —
-+    the only new contract is completing the copy (the event) before reading.
++    def _release(self, size):
++        self.outstanding -= size
 +
-+    Pinned residency is bounded by ``SPEC_CAPTURE_STAGING_BYTES`` (the cache
-+    never shrinks, so this is also the steady-state host footprint): once the
-+    budget is exhausted, ``stage()`` returns ``None`` and the caller falls
-+    back to the synchronous copy until earlier samples are sunk.
-+    """
-+
-+    def __init__(self, max_bytes: Optional[int] = None) -> None:
-+        self._streams: Dict[int, Any] = {}
-+        self._outstanding = 0
-+        self.max_bytes = (
-+            int(os.environ.get("SPEC_CAPTURE_STAGING_BYTES", 16 << 30))
-+            if max_bytes is None
-+            else int(max_bytes)
-+        )
-+
-+    def stage(self, gpu: torch.Tensor) -> Optional[StagedCapture]:
-+        """Copy ``gpu`` into pinned host memory on the copy stream.
-+
-+        Returns ``None`` when staging is unavailable (no CUDA in this
-+        process, or the staging budget is exhausted), and the caller must
-+        fall back to the synchronous copy.
-+        """
-+        if not torch.cuda.is_available() or not gpu.is_cuda:
++    def stage(self, result, sources):
++        size = sum(t.numel() * t.element_size() for t in sources)
++        if size + self.outstanding > self.max_bytes:
 +            return None
-+        nbytes = gpu.element_size() * gpu.numel()
-+        if self._outstanding + nbytes > self.max_bytes:
++        # Allocate all destinations before issuing any DMA; a partial allocation
++        # failure leaves the original result intact for the synchronous fallback.
++        try:
++            host = [torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
++                    for t in sources]
++        except RuntimeError as exc:
++            logger.warning("pinned capture allocation failed; using synchronous D2H: %s", exc)
 +            return None
-+        device_index = (
-+            gpu.device.index
-+            if gpu.device.index is not None
-+            else torch.cuda.current_device()
-+        )
-+        stream = self._streams.get(device_index)
++
++        device = sources[0].device
++        producer = torch.cuda.current_stream(device)
++        stream = self.streams.get(device)
 +        if stream is None:
-+            stream = torch.cuda.Stream(device=gpu.device)
-+            self._streams[device_index] = stream
-+        source = gpu.detach()
-+        # The forward that produced ``source`` already completed (the result
-+        # processor synchronizes ``copy_done`` / materializes the sampled
-+        # token ids first); ``wait_stream`` additionally orders against
-+        # whatever this thread queued on its own current stream.
-+        stream.wait_stream(torch.cuda.current_stream(source.device))
-+        pinned = torch.empty(
-+            source.shape, dtype=source.dtype, device="cpu", pin_memory=True
-+        )
++            stream = self.streams[device] = torch.cuda.Stream(device=device)
++        stream.wait_stream(producer)
 +        with torch.cuda.stream(stream):
-+            pinned.copy_(source, non_blocking=True)
-+        event = torch.cuda.Event()
-+        event.record(stream)
-+        source.record_stream(stream)
-+        self._outstanding += nbytes
-+        return StagedCapture(pinned, event, source, self, nbytes)
++            for dst, src in zip(host, sources):
++                dst.copy_(src.detach(), non_blocking=True)
++                src.record_stream(stream)
++        # The next forward may overwrite a static graph output in place.
++        # Order both that forward and the existing result.copy_done event
++        # after DMA. No host-side wait here or per request.
++        producer.wait_stream(stream)
++        self.outstanding += size
++        weakref.finalize(result, self._release, size)
++        return host
 +
 +
 +_STAGING: Optional[CaptureStaging] = None
 +
 +
-+def get_staging() -> Optional[CaptureStaging]:
-+    """Process-wide capture staging; ``None`` disables the async path.
-+
-+    Set ``SPEC_CAPTURE_SYNC_COPY=1`` to force the original synchronous copy
-+    (rollback/debug). The staging object itself carries no server state, so a
-+    lazy first-use constructor is sufficient.
-+    """
++def copy_capture_batch_to_cpu(result):
++    """Called on the producer stream, before the scheduler records copy_done."""
 +    global _STAGING
-+    if _STAGING is None:
-+        if os.environ.get("SPEC_CAPTURE_SYNC_COPY", "") not in ("", "0"):
-+            return None
-+        _STAGING = CaptureStaging()
-+    return _STAGING
++    output = result.logits_output
++    names = [name for name in ("hidden_states", "last_hidden_states")
++             if getattr(output, name) is not None]
++    sources = [getattr(output, name) for name in names]
++    if not sources:
++        return
++    host = None
++    if (os.environ.get("SPEC_CAPTURE_SYNC_COPY", "") in ("", "0")
++            and all(t.is_cuda and t.device == sources[0].device for t in sources)):
++        if _STAGING is None:
++            _STAGING = CaptureStaging(int(os.environ.get("SPEC_CAPTURE_STAGING_BYTES", 16 << 30)))
++        host = _STAGING.stage(result, sources)
++    if host is None:
++        host = [t.cpu() for t in sources]
++    for name, tensor in zip(names, host):
++        setattr(output, name, tensor)
