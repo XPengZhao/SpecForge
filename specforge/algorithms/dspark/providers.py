@@ -101,7 +101,10 @@ def resume_contract(config, draft_model, training_model):
         contract["dspark_lk_loss_alpha"] = float(training_model.dspark_lk_loss_alpha)
         contract["dspark_lk_kl_scale"] = float(training_model.dspark_lk_kl_scale)
         contract["dspark_lk_kl_decay"] = float(training_model.dspark_lk_kl_decay)
-    if getattr(draft_model, "requires_engram_history", False):
+    if getattr(getattr(draft_model, "markov_head", None), "markov_head_type", None) == "cstm":
+        contract["dspark_cstm"] = dict(draft_model.config.dflash_config["cstm"])
+        contract["dspark_train_cstm_only"] = config.training.dspark_train_cstm_only
+    elif getattr(draft_model, "requires_engram_history", False):
         contract["dspark_engram_table_5x_lr"] = config.training.dspark_engram_table_5x_lr
         contract["dspark_train_engram_only"] = config.training.dspark_train_engram_only
         contract["dspark_engram"] = dict(draft_model.config.dflash_config["engram"])
@@ -116,8 +119,23 @@ def build_draft(config, draft_config):
     from specforge.algorithms.model_providers import build_registered_draft
 
     draft = build_registered_draft(config, draft_config)
+    if getattr(config.model, "cstm_table_path", None):
+        from specforge.training.cstm_table import load_cstm_table
+        load_cstm_table(draft, config.model.cstm_table_path)
+    if getattr(getattr(draft, "markov_head", None), "markov_head_type", None) == "cstm":
+        if not getattr(config.model, "cstm_table_path", None) and not config.training.resume_from:
+            raise ValueError("CSTM requires model.cstm_table_path or resume_from")
+    if config.training.dspark_train_cstm_only:
+        if getattr(getattr(draft, "markov_head", None), "markov_head_type", None) != "cstm":
+            raise ValueError("dspark_train_cstm_only requires a CSTM head")
+        if not config.model.draft_checkpoint_path and not config.training.resume_from:
+            raise ValueError("CSTM-only training requires baseline weights or resume_from")
+        if not config.model.cstm_table_path and not config.training.resume_from:
+            raise ValueError("Fresh CSTM training requires model.cstm_table_path")
+        draft.requires_grad_(False)
+        draft.markov_head.memory.requires_grad_(True)
     if config.training.dspark_train_engram_only:
-        if not getattr(draft, "requires_engram_history", False):
+        if getattr(getattr(draft, "markov_head", None), "markov_head_type", None) != "engram":
             raise ValueError("training.dspark_train_engram_only requires an Engram Markov head")
         draft.requires_grad_(False)
         draft.markov_head.memory.requires_grad_(True)

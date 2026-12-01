@@ -8,6 +8,7 @@ from typing import Optional, Tuple
 import torch
 from torch import nn
 
+from .markov_cstm import CSTM, CSTMZeroEmbedding
 from .dflash import DFlashDraftModel
 from .markov_engram import EngramMemory, EngramValueProjection, EngramVectorGateProjection
 from .registry import register_draft
@@ -154,6 +155,22 @@ class EngramMarkovHead(VanillaMarkovHead):
         )
 
 
+class CSTMMarkovHead(VanillaMarkovHead):
+    def __init__(self, config, options, rank, initialize_memory=None):
+        super().__init__(vocab_size=config.vocab_size, markov_rank=rank)
+        self.markov_head_type = "cstm"
+        with torch.random.fork_rng(devices=[]):
+            self.memory = CSTM(options, config.hidden_size, config.vocab_size, config.rms_norm_eps)
+            if initialize_memory is not None:
+                self.memory.apply(initialize_memory)
+
+    def apply_block_logits(self, base_logits, *, token_ids, hidden_states, bucket_ids):
+        if bucket_ids is None:
+            raise ValueError("CSTM requires causal history entries")
+        baseline = base_logits + self.compute_step_bias(token_ids, hidden_states)
+        return self.memory(bucket_ids, hidden_states, baseline)
+
+
 class GatedMarkovHead(VanillaMarkovHead):
     def __init__(self, *, vocab_size: int, markov_rank: int, hidden_size: int):
         super().__init__(vocab_size=vocab_size, markov_rank=markov_rank)
@@ -296,8 +313,8 @@ def build_markov_head(
         raise ValueError(f"markov_rank must be >= 0, got {markov_rank}")
     markov_head_type = str(dspark_config.get("markov_head_type", "vanilla")).lower()
     if markov_rank == 0:
-        if markov_head_type == "engram":
-            raise ValueError("Engram requires markov_rank > 0")
+        if markov_head_type in ("engram", "cstm"):
+            raise ValueError("Memory heads require markov_rank > 0")
         return None
 
     if markov_head_type == "vanilla":
@@ -309,6 +326,8 @@ def build_markov_head(
         return EngramMarkovHead(
             config, dspark_config["engram"], markov_rank, initialize_memory
         )
+    if markov_head_type == "cstm":
+        return CSTMMarkovHead(config, dspark_config["cstm"], markov_rank, initialize_memory)
     if markov_head_type == "gated":
         return GatedMarkovHead(
             vocab_size=config.vocab_size,
@@ -343,6 +362,9 @@ class DSparkDraftModel(DFlashDraftModel):
         super().__init__(config)
 
     def _init_weights(self, module):
+        if isinstance(module, CSTMZeroEmbedding):
+            nn.init.zeros_(module.weight)
+            return
         if isinstance(module, EngramVectorGateProjection):
             nn.init.zeros_(module.weight)
             nn.init.zeros_(module.bias)
@@ -361,7 +383,7 @@ class DSparkDraftModel(DFlashDraftModel):
         self.markov_head = build_markov_head(
             config, dflash_config, initialize_memory=self._initialize_weights
         )
-        self.requires_engram_history = isinstance(self.markov_head, EngramMarkovHead)
+        self.requires_engram_history = isinstance(self.markov_head, (EngramMarkovHead, CSTMMarkovHead))
         confidence_alpha = float(dflash_config.get("confidence_head_alpha", 0.0) or 0.0)
         self.enable_confidence_head = bool(
             dflash_config.get("enable_confidence_head", confidence_alpha > 0.0)
@@ -412,7 +434,7 @@ class DSparkDraftModel(DFlashDraftModel):
     def _sample_draft_tokens(self, target, draft_hidden, block_output_ids):
         if self.requires_engram_history:
             raise NotImplementedError(
-                "Engram generation requires pre-anchor token history"
+                "Memory-head generation requires pre-anchor token history"
             )
         return super()._sample_draft_tokens(target, draft_hidden, block_output_ids)
 

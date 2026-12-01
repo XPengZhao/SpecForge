@@ -347,7 +347,7 @@ def _runtime_state_file(source: str) -> Optional[str]:
 
 def _load_specforge_draft_state(
     state_path: str, *, expected_strategy: str
-) -> Tuple[Dict[str, Any], Optional[dict]]:
+) -> Tuple[Dict[str, Any], Optional[dict], Optional[dict]]:
     import torch
 
     try:
@@ -370,7 +370,7 @@ def _load_specforge_draft_state(
             f"warm-start checkpoint {state_path} was written by strategy "
             f"{saved_strategy!r}; this run trains {expected_strategy!r}"
         )
-    return state["draft_state_dict"], state.get("dspark_engram")
+    return state["draft_state_dict"], state.get("dspark_engram"), state.get("dspark_cstm")
 
 
 def _load_pretrained_draft_state(
@@ -443,15 +443,17 @@ def warm_start_draft_model(
         )
         return report
 
+    cstm_options = (getattr(draft_config, "dflash_config", None) or {}).get("cstm")
     engram_options = (
         draft_config.dflash_config["engram"]
-        if getattr(model, "requires_engram_history", False)
+        if getattr(getattr(model, "markov_head", None), "markov_head_type", None) == "engram"
         else None
     )
     source_engram = None
+    source_cstm = None
     if runtime_state is not None:
         checkpoint_format: Literal["specforge", "pretrained"] = "specforge"
-        state, source_engram = _load_specforge_draft_state(
+        state, source_engram, source_cstm = _load_specforge_draft_state(
             runtime_state, expected_strategy=strategy
         )
     else:
@@ -473,6 +475,15 @@ def warm_start_draft_model(
             trust_remote_code=trust_remote_code,
         )
 
+    if cstm_options is not None:
+        if runtime_state is None:
+            from transformers import PretrainedConfig
+            source_cfg, _ = PretrainedConfig.get_config_dict(source, cache_dir=cache_dir)
+            source_cstm = (source_cfg.get("dflash_config") or {}).get("cstm")
+        if source_cstm is not None and source_cstm != cstm_options:
+            raise ValueError("CSTM warm-start table layout differs from checkpoint")
+        if source_cstm is None and any("markov_head.memory." in key for key in state):
+            raise ValueError("CSTM requires a vanilla baseline or matching CSTM weights")
     if source_engram is not None:
         from specforge.modeling.draft.markov_engram import engram_weight_layout
 
@@ -501,7 +512,8 @@ def warm_start_draft_model(
     allowed_missing = set()
     if allow_missing_embedding:
         allowed_missing = {key for key in result.missing_keys if "embed" in key.lower()}
-    if engram_options is not None and source_engram is None:
+    if ((engram_options is not None and source_engram is None)
+            or (cstm_options is not None and source_cstm is None)):
         # A vanilla warm start initializes the complete residual branch locally.
         allowed_missing.update(
             k for k in result.missing_keys if k.startswith("markov_head.memory.")

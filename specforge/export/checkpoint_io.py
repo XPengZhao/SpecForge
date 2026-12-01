@@ -90,6 +90,9 @@ def materialize_draft(
 
     draft_config = AutoDraftModelConfig.from_file(draft_config_path)
     options = getattr(draft_config, "dflash_config", None) or {}
+    if options.get("markov_head_type") == "cstm":
+        from specforge.training.cstm_preparation import hydrate_options
+        options["cstm"] = hydrate_options(options["cstm"], state.get("dspark_cstm") or {})
     engram = None
     if str(options.get("markov_head_type")).lower() == "engram":
         engram = options["engram"]
@@ -113,6 +116,8 @@ def materialize_draft(
         raise ValueError(
             "Engram checkpoint and export config disagree on hash or table layout"
         )
+    if state.get("dspark_cstm") != options.get("cstm"):
+        raise ValueError("CSTM checkpoint and export config disagree on table layout")
     model = AutoDraftModel.from_config(draft_config, torch_dtype=torch.bfloat16)
     missing, unexpected = model.load_state_dict(state["draft_state_dict"], strict=False)
     if unexpected:

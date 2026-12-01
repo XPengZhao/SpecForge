@@ -232,6 +232,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.plan:
             print(plan.render())
             return 0
+        from specforge.training.cstm_preparation import prepare_cstm_run
+
+        prepared_overrides = prepare_cstm_run(resolved.config, resolved.algorithm)
+        if prepared_overrides:
+            plan = build_launch_plan(
+                resolved.config,
+                algorithm=resolved.algorithm,
+                config_path=args.config,
+                overrides=[*args.overrides, *prepared_overrides],
+                requested_role=args.role,
+                node_rank=args.node_rank,
+            )
         if plan.kind == "worker":
             os.environ.update(plan.worker_env)
             role_config = _config_for_role(resolved.config, plan.role)

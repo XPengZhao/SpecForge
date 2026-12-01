@@ -92,6 +92,7 @@ class ModelConfig(StrictConfigModel):
     sglang_enable_dp_attention: bool = False
     sglang_enable_dp_lm_head: bool = False
     sglang_ep_size: int = Field(default=1, gt=0)
+    cstm_table_path: Optional[str] = None
     sglang_max_running_requests: Optional[int] = Field(default=None, gt=0)
     sglang_max_total_tokens: Optional[int] = Field(default=None, gt=0)
 
@@ -510,6 +511,7 @@ class TrainingConfig(StrictConfigModel):
     lambda_base_start: float = 1.0
     lambda_base_decay_ratio: float = 0.5
     #: Freeze the existing DSpark draft and optimize only markov_head.memory.
+    dspark_train_cstm_only: bool = False
     dspark_train_engram_only: bool = False
     #: Use Muon for Qwen DSpark backbone linear weights (unsharded matrices).
     dspark_backbone_muon: bool = False
@@ -584,6 +586,11 @@ class TrainingConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _validate_training_shape(self):
+        if self.dspark_train_cstm_only and (
+            self.strategy != "dspark" or self.dspark_train_engram_only
+            or self.dspark_engram_table_5x_lr or self.dspark_backbone_muon
+        ):
+            raise ValueError("CSTM-only requires DSpark with AdamW and no Engram-only/5x flags")
         if self.dspark_backbone_muon and (
             self.strategy != "dspark" or self.dspark_train_engram_only
             or self.fsdp_sharding != "NO_SHARD"
