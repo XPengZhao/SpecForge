@@ -4,16 +4,25 @@ import hashlib
 import itertools
 import json
 
+import numpy as np
+
 PLAN_KEY = "online_prompt_plan"
 REBUILD_ENV = "SPECFORGE_ONLINE_REBUILD_CHECKPOINT"
 PLAN_SUFFIX = ".prompt-plan.json"
+
+
+def _prompt_json_default(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def prompt_plan(prompts, *, seed, epochs, dp_size, batch_size, accumulation_steps):
     digest = hashlib.sha256()
     for prompt in prompts:
         encoded = json.dumps(
-            prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            default=_prompt_json_default,
         ).encode()
         digest.update(encoded)
         digest.update(b"\n")

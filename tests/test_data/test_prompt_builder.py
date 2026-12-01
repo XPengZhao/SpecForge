@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -229,65 +230,64 @@ class TestPreparePromptTasks(unittest.TestCase):
 
 
 
-    def test_parallel_workers_load_arrow_cache_file(self):
-        """Spawn workers memory-map the Arrow cache file instead of receiving
-        a pickled dataset, and payloads stay numpy across the queue."""
-        import importlib.util
+    def test_prompt_hash_matches_legacy_json(self):
+        from specforge.data.prompt_builder import _prompt_task
+        from specforge.training.online_resume import prompt_plan
 
+        payload = {"input_ids": [123, 456], "loss_mask": [0, 1]}
+        legacy = {"task_id": "样本", "payload": payload}
+        task = _prompt_task(payload, "row", max_length=2, min_loss_tokens=1)
+        task["task_id"] = legacy["task_id"]
+        encoded = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        plan = prompt_plan([task], seed=42, epochs=1, dp_size=7, batch_size=4, accumulation_steps=18)
+        self.assertEqual(plan["sha256"], hashlib.sha256((encoded + "\n").encode()).hexdigest())
+
+    def test_validation_precedes_narrowing(self):
         import numpy as np
+        from specforge.data.prompt_builder import _prompt_task
 
-        if importlib.util.find_spec("datasets") is None:
+        for ids, mask in [
+            ([True, 1], [0, 1]), ([1], [1.9]), ([1], np.array([0.9])),
+            ([1], np.array([257])), ([2**32 + 1], [1]),
+            (np.array([2**63], dtype=np.uint64), [1]),
+        ]:
+            with self.subTest(ids=ids, mask=mask), self.assertRaises(ValueError):
+                _prompt_task({"input_ids": ids, "loss_mask": mask}, "row", max_length=2, min_loss_tokens=0)
+
+    def test_parallel_workers_preserve_filtered_arrow_view(self):
+        import numpy as np
+        try:
+            import datasets
+        except ImportError:
             self.skipTest("datasets package not installed")
-        import datasets as real_datasets
-        if not hasattr(real_datasets, "Dataset"):
-            # A repo-local `datasets/` folder can shadow the real package.
-            self.skipTest("datasets package not importable")
+        if not hasattr(datasets, "Dataset"):
+            self.skipTest("datasets package not installed")
 
-        records = [
-            {"input_ids": [1, 2, 3, 4], "loss_mask": [1, 1, 0, 1]},
-            {"input_ids": [5, 6, 7], "loss_mask": [1, 1, 1]},
-            {"input_ids": [8, 9], "loss_mask": [1, 0]},
-        ]
-        table = real_datasets.Dataset.from_dict(
-            {
-                "input_ids": [r["input_ids"] for r in records],
-                "loss_mask": [r["loss_mask"] for r in records],
-            }
-        )
+        # More than 64 retained rows forces two spawn workers. Dropping the
+        # first row shifts every logical index, including the last task.
+        ids = [[i] for i in range(100)]
+        table = datasets.Dataset.from_dict({"input_ids": ids, "loss_mask": [[int(i > 0)] for i in range(100)]})
         with tempfile.TemporaryDirectory() as tmp_dir:
-            cache_file = os.path.join(tmp_dir, "cache-key.pkl")
-            table.to_file(cache_file)
-            raw_rows = [
-                {"conversations": [{"role": "user", "content": f"row {i}"}]}
-                for i in range(len(records))
-            ]
+            physical = table.map(lambda row: row, cache_file_name=os.path.join(tmp_dir, "cache-key.pkl"))
+            filtered = physical.filter(lambda row: row["loss_mask"][0] == 1)
             path = os.path.join(tmp_dir, "raw.jsonl")
-            _write_jsonl(path, raw_rows)
-
-            fake_preprocessing = types.ModuleType("specforge.data.preprocessing")
-            fake_preprocessing.build_eagle3_dataset = lambda **kwargs: table
-            with patch.dict(
-                sys.modules, {"specforge.data.preprocessing": fake_preprocessing}
+            _write_jsonl(path, [{"conversations": [{"role": "user", "content": "test"}]}])
+            preprocessing = types.ModuleType("specforge.data.preprocessing")
+            preprocessing.build_eagle3_dataset = lambda **kwargs: filtered
+            options = dict(tokenizer="tokenizer", chat_template="t", max_length=8,
+                           is_preformatted=False, train_only_last_turn=False, cache_dir=tmp_dir,
+                           cache_key="cache-key", num_proc=1, min_loss_tokens=1)
+            with patch.dict(sys.modules, {"specforge.data.preprocessing": preprocessing}), patch.object(
+                datasets, "load_dataset", return_value=table
             ):
-                prompts = prepare_prompt_tasks(
-                    path,
-                    tokenizer="tokenizer",
-                    chat_template="t",
-                    max_length=8,
-                    is_preformatted=False,
-                    train_only_last_turn=False,
-                    cache_dir=tmp_dir,
-                    cache_key="cache-key",
-                    num_proc=1,
-                    prompt_build_num_proc=2,
-                    min_loss_tokens=1,
-                )
-        self.assertEqual(len(prompts), 3)
-        for prompt, record in zip(prompts, records):
-            payload = prompt["payload"]
-            self.assertIsInstance(payload["input_ids"], np.ndarray)
-            self.assertEqual(payload["input_ids"].tolist(), record["input_ids"])
-            self.assertEqual(payload["loss_mask"].tolist(), record["loss_mask"])
+                serial = prepare_prompt_tasks(path, prompt_build_num_proc=1, **options)
+                parallel = prepare_prompt_tasks(path, prompt_build_num_proc=2, **options)
+        for tasks in [serial, parallel]:
+            self.assertEqual([t["payload"]["input_ids"].tolist() for t in tasks], ids[1:])
+            for task in tasks:
+                self.assertEqual(task["payload"]["loss_mask"].tolist(), [1])
+                self.assertEqual(task["payload"]["input_ids"].dtype, np.int32)
+                self.assertEqual(task["payload"]["loss_mask"].dtype, np.int8)
 
 
 if __name__ == "__main__":

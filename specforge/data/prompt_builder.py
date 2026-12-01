@@ -152,13 +152,6 @@ def _prepare_raw_prompts(
         train_only_last_turn=train_only_last_turn,
         minimum_valid_tokens=min_loss_tokens,
     )
-    # The Arrow cache file (when present) lets each worker memory-map the data
-    # itself instead of receiving a pickled copy through the spawn pipe.
-    cache_file = None
-    if cache_dir and cache_key:
-        candidate = os.path.join(cache_dir, f"{cache_key}.pkl")
-        if os.path.isfile(candidate):
-            cache_file = candidate
     # Task payloads carry compact numpy arrays; restrict columns before
     # iteration to avoid materializing unused attention masks.
     processed_dataset = processed_dataset.with_format(
@@ -171,7 +164,6 @@ def _prepare_raw_prompts(
             max_length=max_length,
             min_loss_tokens=min_loss_tokens,
             limit=limit,
-            cache_file=cache_file,
         )
     rows = (
         (record, f"processed dataset row {index}")
@@ -271,31 +263,16 @@ def _normalize_integer_array(
     source: str,
     binary: bool,
 ) -> "np.ndarray":
-    """Vectorized twin of :func:`_normalize_integer_sequence`.
-
-    Same accepted inputs and error conditions, evaluated per array instead of
-    per element; returns a compact typed array (int32 token ids, int8 masks).
-    """
-    arr = np.asarray(value)
-    if arr.ndim == 2 and arr.shape[0] == 1:
-        arr = arr.reshape(-1)
-    if arr.ndim != 1:
-        raise ValueError(f"{source} field {field} must be one-dimensional")
-
-    if binary:
-        if arr.dtype == np.bool_:
-            arr = arr.astype(np.int8)
-        elif np.issubdtype(arr.dtype, np.integer):
-            pass
-        elif np.issubdtype(arr.dtype, np.floating):
-            # The scalar path used int(item) truncation; mirror it so float
-            # 0/1 masks keep validating.
-            arr = arr.astype(np.int64)
-        else:
-            raise ValueError(
-                f"{source} field {field} must be an integer, got {arr.dtype}"
-            )
-        if arr.size:
+    """Validate before narrowing; keep the common Arrow/NumPy path vectorized."""
+    if isinstance(value, np.ndarray) and value.dtype.kind in "iub":
+        arr = value
+        if arr.ndim == 2 and arr.shape[0] == 1:
+            arr = arr.reshape(-1)
+        if arr.ndim != 1:
+            raise ValueError(f"{source} field {field} must be one-dimensional")
+        if not binary and arr.dtype.kind == "b":
+            raise ValueError(f"{source} field {field} must be an integer, got bool")
+        if binary:
             bad = (arr != 0) & (arr != 1)
             if bad.any():
                 index = int(np.flatnonzero(bad)[0])
@@ -303,15 +280,16 @@ def _normalize_integer_array(
                     f"{source} field {field}[{index}] must be 0 or 1, got "
                     f"{int(arr[index])}"
                 )
-        return arr.astype(np.int8, copy=False)
-
-    if arr.dtype == np.bool_:
-        raise ValueError(f"{source} field {field} must be an integer, got bool")
-    if not np.issubdtype(arr.dtype, np.integer):
-        raise ValueError(
-            f"{source} field {field} must be an integer, got {arr.dtype}"
-        )
-    return arr.astype(np.int32, copy=False)
+    else:
+        # Validate lists before NumPy can coerce mixed values (e.g. True to 1).
+        arr = np.asarray(_normalize_integer_sequence(
+            value, field=field, source=source, binary=binary
+        ))
+    if not binary and arr.size:
+        bounds = np.iinfo(np.int32)
+        if int(arr.min()) < bounds.min or int(arr.max()) > bounds.max:
+            raise ValueError(f"{source} field {field} contains a token ID outside int32 range")
+    return arr.astype(np.int8 if binary else np.int32, copy=False)
 
 
 def _normalize_integer_sequence(
@@ -434,17 +412,10 @@ def _validate_options(
 _TASK_DATASET = None
 
 
-def _init_task_worker(dataset_source):
+def _init_task_worker(dataset):
     global _TASK_DATASET
-    if isinstance(dataset_source, str):
-        # The tokenization cache is an Arrow file on disk: each worker
-        # memory-maps it directly instead of receiving a pickled copy of the
-        # whole processed dataset through the spawn pipe.
-        import datasets
-
-        _TASK_DATASET = datasets.Dataset.from_file(dataset_source)
-    else:
-        _TASK_DATASET = dataset_source
+    # Keep the logical Arrow view, including filter/select indices and format.
+    _TASK_DATASET = dataset
 
 
 def _build_task_batch(bounds, max_length, min_loss_tokens):
@@ -462,7 +433,7 @@ def _build_task_batch(bounds, max_length, min_loss_tokens):
 
 
 def _materialize_dataset_parallel(
-    dataset, *, workers, max_length, min_loss_tokens, limit, cache_file=None
+    dataset, *, workers, max_length, min_loss_tokens, limit
 ):
     from collections import deque
     from concurrent.futures import ProcessPoolExecutor
@@ -477,14 +448,11 @@ def _materialize_dataset_parallel(
         "materialize_tasks", total=total, workers=workers
     ) as summary:
         # Spawn avoids inheriting tokenizer threads or an initialized CUDA runtime.
-        # When the Arrow cache file exists, workers memory-map it themselves;
-        # inheriting the dataset object would pickle it once per worker.
-        worker_source = cache_file if cache_file else dataset
         with ProcessPoolExecutor(
             max_workers=workers,
             mp_context=get_context("spawn"),
             initializer=_init_task_worker,
-            initargs=(worker_source,),
+            initargs=(dataset,),
         ) as pool:
             bounds = iter(
                 (i, min(i + batch_size, total)) for i in range(0, total, batch_size)
