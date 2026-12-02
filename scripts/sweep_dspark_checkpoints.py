@@ -21,7 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_DATASETS = ("gsm8k", "humaneval", "mtbench", "mtbench-zh", "math500", "aime")
-DATASETS = (*DEFAULT_DATASETS, "regen")
+DATASETS = (*DEFAULT_DATASETS, "regen", "belle")
 TOP_P = 1.0
 TOP_K = -1
 DRAFT_TOKENS = 7
@@ -36,6 +36,7 @@ def options():
     p.add_argument("--target", type=Path, default=Path("/data1/models/Qwen3-4B"))
     p.add_argument("--pattern", default="*step*", help="Directory glob under --model-root (step2658 or step-2658)")
     p.add_argument("--data-dir", type=Path, help="Local dataset files prepared by prepare_dspark_eval_data.py")
+    p.add_argument("--belle-path", type=Path, help="BELLE held-out conversation JSONL")
     p.add_argument("--steps", nargs="+", type=int)
     p.add_argument("--datasets", nargs="+", choices=DATASETS, default=DEFAULT_DATASETS)
     p.add_argument("--modes", nargs="+", choices=MODES, default=["greedy", "probabilistic"])
@@ -52,9 +53,15 @@ def options():
         p.error("Specify a valid port and positive concurrency, model length, and startup timeout")
     if len(set(args.datasets)) != len(args.datasets) or len(set(args.modes)) != len(args.modes):
         p.error("Specify each dataset and mode only once")
+    if "belle" in args.datasets:
+        args.belle_path = (args.belle_path or (args.data_dir or Path("datasets/train_3.5M_CN")) / "test_3.5M_CN.jsonl").resolve()
+        if not args.belle_path.is_file():
+            p.error(f"Missing BELLE test file: {args.belle_path}")
     if args.data_dir:
         args.data_dir = args.data_dir.resolve()
         for dataset in args.datasets:
+            if dataset == "belle":
+                continue
             files = (["gsm8k/train.jsonl", "gsm8k/test.jsonl"] if dataset == "gsm8k"
                      else [f"{dataset}.jsonl"])
             for filename in files:
@@ -150,6 +157,11 @@ def run_dataset(a, mode, dataset, out):
         else:
             env["EVAL_DATA_PATH"] = str(a.data_dir / f"{dataset}.jsonl")
     runner = dataset
+    if dataset in ("regen", "belle"):
+        env["EVAL_CONVERSATION_DATASET"] = dataset
+    if dataset == "belle":
+        runner = "regen"
+        env["EVAL_DATA_PATH"] = str(a.belle_path)
     if dataset in ("mtbench", "mtbench-zh"):
         runner = "mtbench"
         env["EVAL_MTBENCH_DATASET"] = dataset

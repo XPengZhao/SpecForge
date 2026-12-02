@@ -42,6 +42,8 @@ def parse_args(argv=None):
         required=True,
         help="Training regen JSONL (conversations or messages).",
     )
+    parser.add_argument("--dataset", choices=("regen", "belle"), default="regen",
+                        help="belle evaluates every record in the held-out split")
     parser.add_argument("--num-questions", type=int, default=256)
     parser.add_argument("--max-concurrency", type=int, default=32)
     parser.add_argument("--max-tokens", type=int, default=4096)
@@ -117,6 +119,10 @@ def extract_prompt(row):
 
 
 def load_tasks(args):
+    belle = getattr(args, "dataset", "regen") == "belle"
+    if belle:
+        args.sample_policy = "entire held-out file in source-line order"
+    seen_ids = set()
     rng = random.Random(args.sample_seed)
     selected = []
     eligible = skipped = 0
@@ -134,7 +140,9 @@ def load_tasks(args):
                 if not isinstance(row, dict):
                     raise ValueError("Expected object")
                 messages = extract_prompt(row)
-            except ValueError:
+            except ValueError as exc:
+                if belle:
+                    raise ValueError(f"Invalid BELLE conversation at line {line_number}: {exc}") from exc
                 skipped += 1
                 continue
             eligible += 1
@@ -146,13 +154,22 @@ def load_tasks(args):
                     json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()
                 ).hexdigest(),
             }
-            if len(selected) < args.num_questions:
+            if belle:
+                source_id = row.get("id")
+                if type(source_id) not in (str, int) or not str(source_id).strip() or str(source_id) in seen_ids:
+                    raise ValueError(f"Missing or duplicate BELLE ID at line {line_number}")
+                seen_ids.add(str(source_id))
+                task.update(task_id=f"belle-{source_id}", source_id=source_id)
+                selected.append(task)
+            elif len(selected) < args.num_questions:
                 selected.append(task)
             else:
                 slot = rng.randrange(eligible)
                 if slot < args.num_questions:
                     selected[slot] = task
-    if eligible < args.num_questions:
+    if belle and not selected:
+        raise ValueError("Empty BELLE test split")
+    if not belle and eligible < args.num_questions:
         raise ValueError(
             f"Need {args.num_questions} eligible records; found {eligible}"
         )
@@ -249,7 +266,7 @@ async def evaluate(args, tasks):
     summary.pop("pass_at_1", None)
     summary.pop("grading", None)
     summary["valid_measurement"] = not (summary["failed_requests"] or metrics_error)
-    write_json(out / "regen.json", summary)
+    write_json(out / f"{getattr(args, 'dataset', 'regen')}.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     if acceptance:
         print(

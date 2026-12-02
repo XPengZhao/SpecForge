@@ -56,6 +56,7 @@ EVAL_ARGS=(
   --host "$HOST"
   --port "$PORT"
   --model "$MODEL"
+  --dataset "${EVAL_CONVERSATION_DATASET:-regen}"
   --data-path "$DATA_PATH"
   --num-questions "$NUM_QUESTIONS"
   --max-tokens "$MAX_TOKENS"
@@ -80,6 +81,6 @@ printf 'Results directory: %s\n' "$RUN_DIR"
 
 # The Python evaluator snapshots counters before and after generation itself.
 "$PYTHON_BIN" "$EVAL_SCRIPT" "${EVAL_ARGS[@]}" \
-  --output-dir "$RUN_DIR/results" 2>&1 | tee "$RUN_DIR/regen.log"
+  --output-dir "$RUN_DIR/results" 2>&1 | tee "$RUN_DIR/${EVAL_CONVERSATION_DATASET:-regen}.log"
 
 printf '\nCompleted. Results and logs: %s\n' "$RUN_DIR"
