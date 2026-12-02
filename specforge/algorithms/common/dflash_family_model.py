@@ -1302,6 +1302,8 @@ class OnlineDSparkModel(OnlineDFlashModel):
             )
             batch = torch.arange(bsz, device=input_ids.device)[:, None, None]
             head_kwargs["engram_bucket_ids"] = buckets[batch, positions]
+        if getattr(self.draft_model, "requires_candidate_embeddings", False):
+            head_kwargs["target_embedding_weight"] = self.embed_tokens.weight
         draft_logits = self.draft_model.apply_logits_head(
             base_logits,
             prev_token_ids=prev_token_ids,

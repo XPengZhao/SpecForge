@@ -9,7 +9,10 @@ import torch
 from torch import nn
 
 from .dflash import DFlashDraftModel
-from .markov_engram import EngramMemory, EngramValueProjection, EngramVectorGateProjection
+from .markov_engram import (
+    EngramMemory, EngramValueProjection, EngramVectorGateProjection,
+    EngramCandidateOutputProjection,
+)
 from .registry import register_draft
 
 
@@ -137,6 +140,8 @@ class EngramMarkovHead(VanillaMarkovHead):
             self.memory = EngramMemory(
                 options, config.hidden_size, rank, config.rms_norm_eps
             )
+            if self.memory.is_candidate and self.memory.candidate_count > config.vocab_size:
+                raise ValueError("candidate_count cannot exceed vocabulary size")
             if initialize_memory is not None:
                 # HF post_init will skip this already-initialized subtree.
                 self.memory.apply(initialize_memory)
@@ -148,9 +153,26 @@ class EngramMarkovHead(VanillaMarkovHead):
         latent = self.get_prev_embeddings(token_ids) + correction
         return self.project_bias(latent)
 
-    def apply_block_logits(self, base_logits, *, token_ids, hidden_states, bucket_ids):
+    def apply_block_logits(
+        self, base_logits, *, token_ids, hidden_states, bucket_ids,
+        target_embedding_weight=None,
+    ):
+        if self.memory.is_candidate:
+            if bucket_ids is None or hidden_states is None:
+                raise ValueError("candidate Engram requires hidden states and causal buckets")
+            baseline = base_logits + self.project_bias(self.get_prev_embeddings(token_ids))
+            return self.memory.correct_logits(
+                baseline, token_ids, hidden_states, bucket_ids, target_embedding_weight
+            )
         return base_logits + self.compute_step_bias(
             token_ids, hidden_states, bucket_ids=bucket_ids
+        )
+
+    def apply_step_logits(self, logits, *, token_ids, hidden_states, bucket_ids,
+                          target_embedding_weight=None):
+        return self.apply_block_logits(
+            logits, token_ids=token_ids, hidden_states=hidden_states,
+            bucket_ids=bucket_ids, target_embedding_weight=target_embedding_weight,
         )
 
 
@@ -343,6 +365,10 @@ class DSparkDraftModel(DFlashDraftModel):
         super().__init__(config)
 
     def _init_weights(self, module):
+        if isinstance(module, EngramCandidateOutputProjection):
+            nn.init.zeros_(module.weight)
+            nn.init.zeros_(module.bias)
+            return
         if isinstance(module, EngramVectorGateProjection):
             nn.init.zeros_(module.weight)
             nn.init.zeros_(module.bias)
@@ -362,6 +388,9 @@ class DSparkDraftModel(DFlashDraftModel):
             config, dflash_config, initialize_memory=self._initialize_weights
         )
         self.requires_engram_history = isinstance(self.markov_head, EngramMarkovHead)
+        self.requires_candidate_embeddings = (
+            self.requires_engram_history and self.markov_head.memory.is_candidate
+        )
         confidence_alpha = float(dflash_config.get("confidence_head_alpha", 0.0) or 0.0)
         self.enable_confidence_head = bool(
             dflash_config.get("enable_confidence_head", confidence_alpha > 0.0)
@@ -389,6 +418,7 @@ class DSparkDraftModel(DFlashDraftModel):
         prev_token_embeddings: Optional[torch.Tensor] = None,
         hidden_states: torch.Tensor,
         engram_bucket_ids: Optional[torch.Tensor] = None,
+        target_embedding_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         del prev_token_embeddings
         if self.markov_head is None:
@@ -400,6 +430,8 @@ class DSparkDraftModel(DFlashDraftModel):
             token_ids=prev_token_ids,
             hidden_states=hidden_states,
             **({"bucket_ids": engram_bucket_ids} if self.requires_engram_history else {}),
+            **({"target_embedding_weight": target_embedding_weight}
+               if self.requires_candidate_embeddings else {}),
         )
         if self.pos0_no_markov and draft_logits.shape[-2] > 0:
             # Ablation: the first predicted position of each block keeps the

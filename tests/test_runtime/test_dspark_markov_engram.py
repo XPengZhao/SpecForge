@@ -471,7 +471,8 @@ def test_engram_mixed_head_patterns_bucket_ids():
         for p in range(ids.size(1)):
             prefix = ids[b, : p + 1].tolist()
             expected = [
-                pattern_reference(prefix, name, options) for name in patterns
+                pattern_reference(prefix, name, {**options, "bucket_counts": count})
+                for name, count in zip(patterns, options["bucket_counts"])
             ]
             torch.testing.assert_close(buckets[b, p], torch.tensor(expected))
     # Sequence starts must yield -1 for heads whose history is unavailable,
