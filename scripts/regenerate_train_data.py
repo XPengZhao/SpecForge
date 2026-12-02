@@ -64,6 +64,21 @@ def validate_regen_input(data: Any) -> str | None:
     )
 
 
+def normalize_regen_input(data: Any) -> Any:
+    """Accept BELLE/ShareGPT fields while retaining record IDs and metadata."""
+    if not isinstance(data, dict) or not isinstance(data.get("conversations"), list):
+        return data
+    messages = []
+    for message in data["conversations"]:
+        if isinstance(message, dict) and "role" not in message and "from" in message:
+            message = dict(message)
+            role = message.pop("from")
+            message["role"] = {"human": "user", "gpt": "assistant"}.get(role, role) if isinstance(role, str) else role
+            message["content"] = message.pop("value", None)
+        messages.append(message)
+    return {**data, "conversations": messages}
+
+
 def set_skipped(data: Any, error: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         return {"status": "skipped", "error": error, "data": data}
@@ -449,7 +464,7 @@ def main():
             if args.num_samples is not None and submitted_samples >= args.num_samples:
                 break
 
-            data = json.loads(line.strip())
+            data = normalize_regen_input(json.loads(line.strip()))
             invalid_reason = validate_regen_input(data)
             if invalid_reason is not None:
                 skipped_file_handle.write(
