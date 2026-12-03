@@ -30,6 +30,8 @@ def engram_weight_layout(options):
     # Missing and explicitly disabled gates describe the same old architecture.
     if layout.get("vector_gate") is False:
         layout.pop("vector_gate")
+    if layout.get("signed_sqrt_gate") is False:
+        layout.pop("signed_sqrt_gate")
     return layout
 
 
@@ -47,6 +49,9 @@ class EngramMemory(nn.Module):
         self.vector_gate = config.get("vector_gate", False)
         if type(self.vector_gate) is not bool:
             raise ValueError("Engram vector_gate must be a boolean")
+        self.signed_sqrt_gate = config.get("signed_sqrt_gate", False)
+        if type(self.signed_sqrt_gate) is not bool:
+            raise ValueError("Engram signed_sqrt_gate must be a boolean")
         value_init = config.get("value_init", "zero")
         if value_init not in ("zero", "random"):
             raise ValueError("Engram value_init must be zero or random")
@@ -141,7 +146,11 @@ class EngramMemory(nn.Module):
         memory = torch.cat(chunks, dim=-1)
         q = self.query_norm(self.query(hidden_states))
         k = self.key_norm(self.key(memory))
-        gate = ((q.float() * k.float()).sum(-1, keepdim=True) * self.scale).sigmoid()
+        score = (q.float() * k.float()).sum(-1, keepdim=True) * self.scale
+        if self.signed_sqrt_gate:
+            # Match the original Engram demo; clamp keeps backward finite at zero.
+            score = score.abs().clamp_min(1e-6).sqrt() * score.sign()
+        gate = score.sigmoid()
         value = self.value(memory)
         if self.vector_gate:
             modulation = 2.0 * self.vector_gate_proj(

@@ -267,9 +267,11 @@ def test_engram_table_lr_group_and_resume():
 @pytest.mark.parametrize("hf_source", [False, True])
 @pytest.mark.parametrize("sample_from_anchor", [True, False])
 @pytest.mark.parametrize("vector_gate", [False, True])
-def test_vanilla_warm_start_and_engram_hf_roundtrip(tmp_path, hf_source, sample_from_anchor, vector_gate):
+@pytest.mark.parametrize("signed_sqrt_gate", [False, True])
+def test_vanilla_warm_start_and_engram_hf_roundtrip(tmp_path, hf_source, sample_from_anchor, vector_gate, signed_sqrt_gate):
     vanilla = DSparkDraftModel(config("vanilla")).bfloat16()
     c = config()
+    c.dflash_config["engram"]["signed_sqrt_gate"] = signed_sqrt_gate
     c.sample_from_anchor = sample_from_anchor
     if vector_gate:
         c.dflash_config["engram"]["vector_gate"] = True
@@ -328,6 +330,7 @@ def test_vanilla_warm_start_and_engram_hf_roundtrip(tmp_path, hf_source, sample_
         == 0
     )
     restored = DSparkDraftModel.from_pretrained(dest, dtype=torch.bfloat16)
+    assert restored.markov_head.memory.signed_sqrt_gate is signed_sqrt_gate
     assert restored.sample_from_anchor is sample_from_anchor
     assert contract["dspark_sample_from_anchor"] is sample_from_anchor
     restored_ids = restored.markov_head.memory.bucket_ids(tokens)
@@ -533,3 +536,44 @@ def test_engram_pos0_no_markov_keeps_backbone_logits(pos0_no_markov):
         assert not torch.equal(out[..., 1:, :], base[..., 1:, :])
     else:
         assert not torch.equal(out[..., 0, :], base[..., 0, :])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_signed_sqrt_gate_formula_and_gradients(enabled):
+    options = dict(config().dflash_config["engram"], signed_sqrt_gate=enabled, value_init="random")
+    memory = EngramMemory(options, 16, 4, 1e-6)
+    hidden = torch.randn(1, 4, 16, requires_grad=True)
+    ids = memory.bucket_ids(torch.tensor([[1, 2, 3, 4]]))
+    # Include exact-zero scores to check the numerical guard in backward.
+    with torch.no_grad():
+        hidden[:, 0].zero_()
+    rows = torch.cat([table(ids[..., i].clamp_min(0)) * (ids[..., i] >= 0).unsqueeze(-1)
+                      for i, table in enumerate(memory.tables)], -1)
+    q = memory.query_norm(memory.query(hidden))
+    k = memory.key_norm(memory.key(rows))
+    score = (q.float() * k.float()).sum(-1, keepdim=True) * memory.scale
+    if enabled:
+        score = score.sign() * score.abs().clamp_min(1e-6).sqrt()
+    expected = score.sigmoid() * memory.value(rows)
+    actual = memory(ids, hidden)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    actual.sum().backward()
+    assert torch.isfinite(hidden.grad).all()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in memory.parameters())
+
+
+def test_signed_sqrt_gate_default_and_contract():
+    options = config().dflash_config["engram"]
+    old = EngramMemory(options, 16, 4, 1e-6)
+    disabled = EngramMemory(dict(options, signed_sqrt_gate=False), 16, 4, 1e-6)
+    disabled.load_state_dict(old.state_dict())
+    with torch.no_grad():
+        old.value.weight.normal_()
+        disabled.load_state_dict(old.state_dict())
+    hidden = torch.randn(1, 3, 16)
+    ids = old.bucket_ids(torch.tensor([[1, 2, 3]]))
+    torch.testing.assert_close(old(ids, hidden), disabled(ids, hidden), atol=0, rtol=0)
+    assert engram_weight_layout(options) == engram_weight_layout(dict(options, signed_sqrt_gate=False))
+    assert engram_weight_layout(options) != engram_weight_layout(dict(options, signed_sqrt_gate=True))
+    with pytest.raises(ValueError, match="signed_sqrt_gate must be a boolean"):
+        EngramMemory(dict(options, signed_sqrt_gate="true"), 16, 4, 1e-6)
