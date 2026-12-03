@@ -362,6 +362,15 @@ class DSparkDraftModel(DFlashDraftModel):
             config, dflash_config, initialize_memory=self._initialize_weights
         )
         self.requires_engram_history = isinstance(self.markov_head, EngramMarkovHead)
+        self.requires_anchor_engram = (
+            self.requires_engram_history
+            and self.markov_head.memory.anchor_injection_layer is not None
+        )
+        if self.requires_anchor_engram:
+            if self.markov_head.memory.anchor_injection_layer >= len(self.layers):
+                raise ValueError(
+                    "anchor_injection_layer must index an existing backbone layer"
+                )
         confidence_alpha = float(dflash_config.get("confidence_head_alpha", 0.0) or 0.0)
         self.enable_confidence_head = bool(
             dflash_config.get("enable_confidence_head", confidence_alpha > 0.0)
@@ -380,6 +389,34 @@ class DSparkDraftModel(DFlashDraftModel):
             if self.confidence_head_with_markov:
                 input_dim += self.markov_head.markov_rank
             self.confidence_head = AcceptRatePredictor(input_dim=input_dim)
+
+    def _prepare_layer_input(
+        self, layer_idx, hidden_states, anchor_bucket_ids, anchor_keep_mask
+    ):
+        if (
+            not self.requires_anchor_engram
+            or layer_idx != self.markov_head.memory.anchor_injection_layer
+        ):
+            return hidden_states
+        if anchor_bucket_ids is None or anchor_keep_mask is None:
+            raise ValueError(
+                "Anchor Engram requires causal anchor buckets and a block keep mask"
+            )
+        block_width = self.block_size + int(not self.sample_from_anchor)
+        blocks = hidden_states.unflatten(1, (-1, block_width))
+        if anchor_bucket_ids.shape != (
+            *blocks.shape[:2], len(self.markov_head.memory.tables)
+        ):
+            raise ValueError("Anchor Engram buckets must have shape [batch, blocks, heads]")
+        if anchor_keep_mask.shape != blocks.shape[:2]:
+            raise ValueError("Anchor Engram keep mask must have shape [batch, blocks]")
+        memory = self.markov_head.memory
+        correction = memory.anchor_readout(
+            memory.lookup(anchor_bucket_ids), blocks[:, :, 0]
+        )
+        correction = correction * anchor_keep_mask.to(correction.dtype).unsqueeze(-1)
+        anchor = blocks[:, :, :1] + correction.unsqueeze(2)
+        return torch.cat((anchor, blocks[:, :, 1:]), dim=2).flatten(1, 2)
 
     def apply_logits_head(
         self,

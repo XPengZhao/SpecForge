@@ -171,8 +171,14 @@ def test_engram_training_alignment_gradient_and_no_future_leakage(sample_from_an
     torch.testing.assert_close(after[0, 0, 0], parallel[0, 0, 0], rtol=0, atol=0)
 
 
-def test_train_engram_only_from_vanilla_checkpoint(tmp_path):
-    src = DSparkDraftModel(config("vanilla"))
+@pytest.mark.parametrize("anchor_injection", [False, True])
+def test_train_engram_only_from_vanilla_checkpoint(tmp_path, anchor_injection):
+    source_config, draft_config = config("vanilla"), config()
+    if anchor_injection:
+        source_config.num_hidden_layers = draft_config.num_hidden_layers = 2
+        source_config.layer_types = draft_config.layer_types = ["full_attention"] * 2
+        draft_config.dflash_config["engram"]["anchor_injection_layer"] = 1
+    src = DSparkDraftModel(source_config)
     torch.save({"draft_state_dict": src.state_dict()}, tmp_path / "training_state.pt")
     cfg = SimpleNamespace(
         model=SimpleNamespace(
@@ -186,7 +192,7 @@ def test_train_engram_only_from_vanilla_checkpoint(tmp_path):
         ),
     )
     with patch("specforge.algorithms.model_providers._device", return_value="cpu"):
-        draft = build_draft(cfg, config())
+        draft = build_draft(cfg, draft_config)
     assert {n for n, p in draft.named_parameters() if p.requires_grad} == {
         f"markov_head.memory.{n}"
         for n, _ in draft.markov_head.memory.named_parameters()
@@ -202,6 +208,8 @@ def test_train_engram_only_from_vanilla_checkpoint(tmp_path):
     loss.backward()
     optimizer.step()
     assert draft.markov_head.memory.value.weight.count_nonzero() > 0
+    if anchor_injection:
+        assert draft.markov_head.memory.anchor_readout.value.weight.count_nonzero() > 0
     for name, weight in src.state_dict().items():
         torch.testing.assert_close(draft.state_dict()[name], weight, atol=0, rtol=0)
 
@@ -474,7 +482,8 @@ def test_engram_mixed_head_patterns_bucket_ids():
         for p in range(ids.size(1)):
             prefix = ids[b, : p + 1].tolist()
             expected = [
-                pattern_reference(prefix, name, options) for name in patterns
+                pattern_reference(prefix, name, dict(options, bucket_counts=count))
+                for name, count in zip(patterns, options["bucket_counts"])
             ]
             torch.testing.assert_close(buckets[b, p], torch.tensor(expected))
     # Sequence starts must yield -1 for heads whose history is unavailable,
@@ -577,3 +586,196 @@ def test_signed_sqrt_gate_default_and_contract():
     assert engram_weight_layout(options) != engram_weight_layout(dict(options, signed_sqrt_gate=True))
     with pytest.raises(ValueError, match="signed_sqrt_gate must be a boolean"):
         EngramMemory(dict(options, signed_sqrt_gate="true"), 16, 4, 1e-6)
+
+
+def anchor_config(enabled=True, sample_from_anchor=True):
+    c = config()
+    c.num_hidden_layers = 2
+    c.layer_types = ["full_attention"] * 2
+    c.sample_from_anchor = sample_from_anchor
+    c.dflash_config["engram"]["vector_gate"] = True
+    if enabled:
+        c.dflash_config["engram"]["anchor_injection_layer"] = 1
+    return c
+
+
+@pytest.mark.parametrize("sample_from_anchor", [True, False])
+def test_anchor_injection_positions_causality_and_shared_table_gradients(
+    sample_from_anchor,
+):
+    torch.manual_seed(51)
+    draft = DSparkDraftModel(anchor_config(sample_from_anchor=sample_from_anchor))
+    wrapper = training(draft)
+    memory = draft.markov_head.memory
+    ids = torch.randint(22, (2, 12))
+    features = torch.randn(2, 12, 32)
+    mask = torch.ones_like(ids)
+    anchors = torch.tensor([[0, 3], [2, 3]])
+    keep = torch.tensor([[True, True], [True, False]])
+    wrapper._sample_anchor_positions = lambda *args: (anchors, keep)
+    with patch.object(draft, "forward", wraps=draft.forward) as call:
+        _, _, before = wrapper._forward_draft_blocks(ids, features, mask)
+    kw = call.call_args.kwargs
+    expected = memory.bucket_ids(ids)[torch.arange(2)[:, None], anchors]
+    torch.testing.assert_close(kw["anchor_engram_bucket_ids"], expected)
+    assert memory.anchor_readout.value.weight.count_nonzero() == 0
+    # A zero-initialized injection must exactly preserve the existing backbone.
+    draft.requires_anchor_engram = False
+    _, _, disabled = wrapper._forward_draft_blocks(ids, features, mask)
+    torch.testing.assert_close(before, disabled, atol=0, rtol=0)
+    draft.requires_anchor_engram = True
+    with torch.no_grad():
+        memory.anchor_readout.value.weight.normal_(std=0.1)
+        memory.value.weight.normal_(std=0.1)
+    width = wrapper.query_block_size
+    h = torch.randn(2, 2 * width, 16)
+    actual = draft._prepare_layer_input(1, h, expected, keep).reshape(2, 2, width, 16)
+    original = h.reshape_as(actual)
+    torch.testing.assert_close(actual[:, :, 1:], original[:, :, 1:], atol=0, rtol=0)
+    torch.testing.assert_close(
+        actual[:, :, 0][~keep], original[:, :, 0][~keep], atol=0, rtol=0
+    )
+    assert not torch.equal(actual[:, :, 0][keep], original[:, :, 0][keep])
+    torch.testing.assert_close(
+        draft._prepare_layer_input(0, h, expected, keep), h, atol=0, rtol=0
+    )
+    _, _, output = wrapper._forward_draft_blocks(ids, features, mask)
+    changed_ids, changed_features = ids.clone(), features.clone()
+    changed_ids[:, 4:] = (changed_ids[:, 4:] + 1) % 22
+    changed_features[:, 4:] = torch.randn_like(changed_features[:, 4:]) * 10
+    _, _, changed = wrapper._forward_draft_blocks(changed_ids, changed_features, mask)
+    valid = keep[..., None, None].expand(2, 2, 7, 16)
+    torch.testing.assert_close(
+        output.reshape(2, 2, 7, 16)[valid],
+        changed.reshape(2, 2, 7, 16)[valid],
+        atol=0,
+        rtol=0,
+    )
+    assert not torch.equal(
+        output.reshape(2, 2, 7, 16)[valid], before.reshape(2, 2, 7, 16)[valid]
+    )
+    # Both consumers backpropagate into the sole registered set of tables.
+    table = memory.tables[0].weight
+    backbone_grad = torch.autograd.grad(
+        output.square().sum(), table, retain_graph=True
+    )[0]
+    head_loss = memory(expected, torch.randn(2, 2, 16)).square().sum()
+    head_grad = torch.autograd.grad(head_loss, table, retain_graph=True)[0]
+    total_grad = torch.autograd.grad(output.square().sum() + head_loss, table)[0]
+    assert backbone_grad.abs().sum() > 0 and head_grad.abs().sum() > 0
+    torch.testing.assert_close(total_grad, backbone_grad + head_grad)
+    assert sum(isinstance(m, torch.nn.Embedding) for m in memory.modules()) == len(
+        memory.tables
+    )
+
+
+@pytest.mark.parametrize("sample_from_anchor", [True, False])
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_anchor_online_training_gradients(sample_from_anchor, checkpointing):
+    draft = DSparkDraftModel(anchor_config(sample_from_anchor=sample_from_anchor))
+    if checkpointing:
+        draft.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+    wrapper = training(draft)
+    wrapper._sample_anchor_positions = lambda *args: (
+        torch.tensor([[3]]),
+        torch.tensor([[True]]),
+    )
+    ids, mask = torch.randint(22, (1, 12)), torch.ones(1, 12, dtype=torch.long)
+    features, target_last = torch.randn(1, 12, 32), torch.randn(1, 12, 16)
+    opt = torch.optim.AdamW(draft.parameters(), lr=0.003)
+    loss, _, _ = wrapper(ids, features, mask, target_last)
+    loss.backward()
+    assert draft.markov_head.memory.anchor_readout.value.weight.grad.abs().sum() > 0
+    opt.step()
+    opt.zero_grad()
+    loss, _, _ = wrapper(ids, features, mask, target_last)
+    loss.backward()
+    opt.step()
+    opt.zero_grad()
+    loss, _, _ = wrapper(ids, features, mask, target_last)
+    loss.backward()
+    for name, p in draft.markov_head.memory.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        assert p.grad.abs().sum() > 0, name
+
+
+@pytest.mark.parametrize("hf_source", [False, True])
+def test_anchor_engram_warmstart_and_hf_export(tmp_path, hf_source):
+    old = DSparkDraftModel._from_config(
+        anchor_config(False), torch_dtype=torch.bfloat16
+    )
+    with torch.no_grad():
+        old.markov_head.memory.value.weight.normal_()
+    c = anchor_config()
+    draft = DSparkDraftModel._from_config(c, torch_dtype=torch.bfloat16)
+    src = tmp_path / "old"
+    src.mkdir()
+    if hf_source:
+        old.save_pretrained(src)
+    else:
+        torch.save(
+            {
+                "draft_state_dict": old.state_dict(),
+                "dspark_engram": old.config.dflash_config["engram"],
+            },
+            src / "training_state.pt",
+        )
+    warm_start_draft_model(draft, str(src), draft_config=c, strategy="dspark")
+    assert draft.markov_head.memory.anchor_readout.value.weight.count_nonzero() == 0
+    for name, weight in old.state_dict().items():
+        torch.testing.assert_close(draft.state_dict()[name], weight, atol=0, rtol=0)
+    with torch.no_grad():
+        draft.markov_head.memory.anchor_readout.value.weight.normal_(std=0.1)
+    wrapped = training(draft)
+    contract = resume_contract(
+        SimpleNamespace(training=TrainingConfig(strategy="dspark")), draft, wrapped
+    )
+    state = {"draft_state_dict": draft.state_dict(), **contract}
+    ckpt, cfg, dest = tmp_path / "state.pt", tmp_path / "draft.json", tmp_path / "hf"
+    torch.save(state, ckpt)
+    c.to_json_file(cfg)
+    assert (
+        specforge_cli(
+            [
+                "export",
+                "--to",
+                "hf",
+                "--checkpoint",
+                str(ckpt),
+                "--draft-config",
+                str(cfg),
+                "--output-dir",
+                str(dest),
+            ]
+        )
+        == 0
+    )
+    restored = DSparkDraftModel.from_pretrained(dest, dtype=torch.bfloat16)
+    assert restored.requires_anchor_engram
+    assert restored.markov_head.memory.anchor_injection_layer == 1
+    kw = dict(
+        position_ids=torch.arange(12).unsqueeze(0),
+        noise_embedding=torch.randn(1, 7, 16).bfloat16(),
+        target_hidden=torch.randn(1, 5, 32).bfloat16(),
+        anchor_engram_bucket_ids=draft.markov_head.memory.bucket_ids(
+            torch.tensor([[1, 2, 3]])
+        )[:, -1:],
+        anchor_engram_keep_mask=torch.ones(1, 1, dtype=torch.bool),
+    )
+    torch.testing.assert_close(restored(**kw), draft(**kw), atol=0, rtol=0)
+    for name, weight in draft.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], weight, atol=0, rtol=0)
+    # Exact resume/export must not silently remove injection from a trained model.
+    with pytest.raises(ValueError, match="disagree"):
+        anchor_config(False).to_json_file(tmp_path / "wrong.json")
+        materialize_draft(state, str(tmp_path / "wrong.json"))
+
+
+@pytest.mark.parametrize("layer", [-1, True, 2, "1"])
+def test_anchor_engram_rejects_invalid_layer(layer):
+    c = anchor_config()
+    c.dflash_config["engram"]["anchor_injection_layer"] = layer
+    with pytest.raises(ValueError, match="anchor_injection_layer"):
+        DSparkDraftModel(c)

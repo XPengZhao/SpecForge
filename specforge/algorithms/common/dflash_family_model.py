@@ -325,11 +325,23 @@ class OnlineDFlashModel(nn.Module):
                 context_window=getattr(self.draft_model, "context_window", None),
             )
 
+        anchor_kwargs = {}
+        if getattr(self.draft_model, "requires_anchor_engram", False):
+            buckets = self.draft_model.markov_head.memory.bucket_ids(input_ids)
+            batch = torch.arange(bsz, device=device)[:, None]
+            anchor_kwargs = {
+                "anchor_engram_bucket_ids": buckets[
+                    batch, anchor_positions.clamp(0, seq_len - 1)
+                ],
+                "anchor_engram_keep_mask": block_keep_mask,
+            }
+
         output_hidden = self.draft_model(
             position_ids=full_position_ids,
             noise_embedding=noise_embedding,
             target_hidden=hidden_states,
             attention_mask=dflash_attn_mask,
+            **anchor_kwargs,
         )
         if self.query_block_size != self.block_size:
             # Drop each block's anchor after attention, before any prediction head.

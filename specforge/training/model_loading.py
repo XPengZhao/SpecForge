@@ -473,10 +473,21 @@ def warm_start_draft_model(
             trust_remote_code=trust_remote_code,
         )
 
+    adding_anchor_readout = False
     if source_engram is not None:
         from specforge.modeling.draft.markov_engram import engram_weight_layout
 
-        if engram_weight_layout(source_engram) != engram_weight_layout(engram_options):
+        source_layout = engram_weight_layout(source_engram)
+        target_layout = engram_weight_layout(engram_options)
+        if target_layout is not None:
+            without_anchor = dict(target_layout)
+            without_anchor.pop("anchor_injection_layer", None)
+            adding_anchor_readout = (
+                "anchor_injection_layer" not in source_layout
+                and "anchor_injection_layer" in target_layout
+                and source_layout == without_anchor
+            )
+        if source_layout != target_layout and not adding_anchor_readout:
             raise ValueError("Engram warm-start hash layout differs from checkpoint")
     if engram_options is not None and source_engram is None and any(
         "markov_head.memory." in key for key in state
@@ -505,6 +516,11 @@ def warm_start_draft_model(
         # A vanilla warm start initializes the complete residual branch locally.
         allowed_missing.update(
             k for k in result.missing_keys if k.startswith("markov_head.memory.")
+        )
+    if adding_anchor_readout:
+        allowed_missing.update(
+            k for k in result.missing_keys
+            if k.startswith("markov_head.memory.anchor_readout.")
         )
     required_missing = sorted(set(result.missing_keys) - allowed_missing)
     if required_missing:

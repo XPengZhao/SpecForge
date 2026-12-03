@@ -32,6 +32,8 @@ def engram_weight_layout(options):
         layout.pop("vector_gate")
     if layout.get("signed_sqrt_gate") is False:
         layout.pop("signed_sqrt_gate")
+    if layout.get("anchor_injection_layer") is None:
+        layout.pop("anchor_injection_layer", None)
     return layout
 
 
@@ -41,6 +43,30 @@ class EngramValueProjection(nn.Linear):
 
 class EngramVectorGateProjection(nn.Linear):
     """Zero logits give an identity modulation, 2 * sigmoid(0) = 1."""
+
+
+class EngramAnchorReadout(nn.Module):
+    """Independent context gate and zero-initialized backbone residual readout."""
+
+    def __init__(self, width, hidden_size, eps, signed_sqrt_gate=False):
+        super().__init__()
+        self.query = nn.Linear(hidden_size, width, bias=False)
+        self.key = nn.Linear(width, width, bias=False)
+        self.query_norm = nn.RMSNorm(width, eps=eps)
+        self.key_norm = nn.RMSNorm(width, eps=eps)
+        self.value = EngramValueProjection(width, hidden_size, bias=False)
+        nn.init.zeros_(self.value.weight)
+        self.scale = width ** -0.5
+        self.signed_sqrt_gate = signed_sqrt_gate
+
+    def forward(self, memory, hidden):
+        q = self.query_norm(self.query(hidden))
+        k = self.key_norm(self.key(memory))
+        score = (q.float() * k.float()).sum(-1, keepdim=True) * self.scale
+        if self.signed_sqrt_gate:
+            score = score.abs().clamp_min(1e-6).sqrt() * score.sign()
+        value = self.value(memory)
+        return score.sigmoid().to(value.dtype) * value
 
 
 class EngramMemory(nn.Module):
@@ -117,6 +143,19 @@ class EngramMemory(nn.Module):
                 nn.init.zeros_(self.vector_gate_proj.weight)
                 nn.init.zeros_(self.vector_gate_proj.bias)
 
+        self.anchor_injection_layer = config.get("anchor_injection_layer")
+        if self.anchor_injection_layer is not None:
+            if (
+                type(self.anchor_injection_layer) is not int
+                or self.anchor_injection_layer < 0
+            ):
+                raise ValueError(
+                    "Engram anchor_injection_layer must be a nonnegative integer or null"
+                )
+            self.anchor_readout = EngramAnchorReadout(
+                width, hidden_size, eps, self.signed_sqrt_gate
+            )
+
     def bucket_ids(self, input_ids):
         """[batch, sequence, heads]; -1 denotes unavailable history for a head's pattern."""
         ids = input_ids.long()
@@ -137,13 +176,16 @@ class EngramMemory(nn.Module):
             heads.append(torch.where(valid, mixed.remainder(count), -1))
         return torch.stack(heads, dim=-1)
 
-    def forward(self, bucket_ids, hidden_states):
+    def lookup(self, bucket_ids):
         chunks = []
         for index, table in enumerate(self.tables):
             ids = bucket_ids[..., index]
             row = table(ids.clamp_min(0))
             chunks.append(row * (ids >= 0).unsqueeze(-1))
-        memory = torch.cat(chunks, dim=-1)
+        return torch.cat(chunks, dim=-1)
+
+    def forward(self, bucket_ids, hidden_states):
+        memory = self.lookup(bucket_ids)
         q = self.query_norm(self.query(hidden_states))
         k = self.key_norm(self.key(memory))
         score = (q.float() * k.float()).sum(-1, keepdim=True) * self.scale

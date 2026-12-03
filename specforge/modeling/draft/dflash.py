@@ -369,6 +369,11 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         draft_logits = target.lm_head(draft_hidden[:, 1:, :])
         return sample(draft_logits)
 
+    def _prepare_layer_input(
+        self, layer_idx, hidden_states, anchor_bucket_ids, anchor_keep_mask
+    ):
+        return hidden_states
+
     def forward(
         self,
         position_ids: torch.LongTensor,
@@ -377,12 +382,17 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         target_hidden: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: bool = False,
+        anchor_engram_bucket_ids: Optional[torch.Tensor] = None,
+        anchor_engram_keep_mask: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         hidden_states = noise_embedding
         target_hidden = self.hidden_norm(self.fc(target_hidden))
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        for layer in self.layers:
+        for layer_idx, layer in enumerate(self.layers):
+            hidden_states = self._prepare_layer_input(
+                layer_idx, hidden_states, anchor_engram_bucket_ids, anchor_engram_keep_mask
+            )
             hidden_states = layer(
                 hidden_states=hidden_states,
                 target_hidden=target_hidden,
