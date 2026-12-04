@@ -8,10 +8,12 @@ Other modalities own prompt preparation through ``ServerInputAdapter``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from numbers import Integral
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -21,8 +23,32 @@ from .preparation_progress import preparation_rows, preparation_stage
 PromptTaskDict = dict[str, Any]
 
 
+def resolve_training_files(path):
+    """Resolve explicit files or dataset directories, preserving source order."""
+    entries = path if isinstance(path, (list, tuple)) else [path]
+    if not entries:
+        raise ValueError("Training source list is empty")
+    files = []
+    for entry in entries:
+        if not os.fspath(entry).strip():
+            raise ValueError("Training source path is empty")
+        source = Path(entry).expanduser()
+        if source.is_dir():
+            candidates = [source / "data/train.jsonl", source / "train.jsonl"]
+            source = next((p for p in candidates if p.is_file()), None)
+            if source is None:
+                raise ValueError(f"No data/train.jsonl or train.jsonl in {entry}")
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        resolved = str(source.resolve())
+        if resolved in files:
+            raise ValueError(f"Duplicate training file: {resolved}")
+        files.append(resolved)
+    return files
+
+
 def prepare_prompt_tasks(
-    path: str | os.PathLike[str],
+    path: str | os.PathLike[str] | list[str],
     tokenizer: Any,
     *,
     chat_template: str | None,
@@ -36,7 +62,7 @@ def prepare_prompt_tasks(
     min_loss_tokens: int = 1,
     max_prompts: int | None = None,
 ) -> list[PromptTaskDict]:
-    """Prepare runtime prompt dictionaries from a JSONL file.
+    """Prepare runtime prompt dictionaries from files or dataset directories.
 
     Each returned item has the control-plane shape
     ``{"payload": {"input_ids": [...], "loss_mask": [...]}}`` and contains no
@@ -56,7 +82,26 @@ def prepare_prompt_tasks(
     )
     if prompt_build_num_proc < 1:
         raise ValueError("prompt_build_num_proc must be positive")
-    path_string = os.fspath(path)
+    files = resolve_training_files(path)
+    multiple_sources = isinstance(path, (list, tuple)) or Path(path).expanduser().is_dir()
+    if multiple_sources:
+        tasks = []
+        for source in files:
+            remaining = None if max_prompts in (None, 0) else max_prompts - len(tasks)
+            if remaining == 0:
+                break
+            stat = os.stat(source)
+            identity = [cache_key, source, stat.st_size, stat.st_mtime_ns]
+            source_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            tasks.extend(prepare_prompt_tasks(
+                source, tokenizer, chat_template=chat_template, max_length=max_length,
+                is_preformatted=is_preformatted, train_only_last_turn=train_only_last_turn,
+                cache_dir=cache_dir, cache_key=source_key if cache_key is not None else None,
+                num_proc=num_proc, prompt_build_num_proc=prompt_build_num_proc,
+                min_loss_tokens=min_loss_tokens, max_prompts=remaining,
+            ))
+        return tasks
+    path_string = os.path.expanduser(os.fspath(path))
     with preparation_stage("inspect_input", path=path_string) as summary:
         first_record = next(_iter_records(path_string), None)
         summary["format"] = (

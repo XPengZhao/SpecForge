@@ -76,6 +76,13 @@ def _write(payload: dict, suffix: str) -> str:
 
 
 class ConfigSchemaTest(unittest.TestCase):
+    def test_training_sources_override_accepts_list_and_scalar(self):
+        cfg = Config.model_validate(_online_payload())
+        configured = apply_overrides(cfg, ['data.train_data_path=["/belle", "/blend"]'])
+        self.assertEqual(configured.data.train_data_path, ["/belle", "/blend"])
+        configured = apply_overrides(configured, ["data.train_data_path=/single.jsonl"])
+        self.assertEqual(configured.data.train_data_path, "/single.jsonl")
+
     def test_checkpoint_overwrite_requires_explicit_opt_in(self):
         cfg = Config.model_validate(copy.deepcopy(MINIMAL))
         self.assertFalse(cfg.training.overwrite_checkpoints)

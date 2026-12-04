@@ -175,7 +175,7 @@ Exactly one of the first three fields must be non-empty:
 
 | Field | Default | What to write |
 | --- | --- | --- |
-| `data.train_data_path` | `""` | Raw conversation/preformatted JSON or JSONL sent to the online capture producer. |
+| `data.train_data_path` | `""` | Raw conversation/preformatted JSON or JSONL sent to the online capture producer. Accepts a path or a list of paths; directories resolve to `data/train.jsonl`, then `train.jsonl`. Sources share one global `max_prompts` limit and are shuffled together each online epoch. |
 | `data.prompts_path` | `""` | Pre-tokenized online JSONL with `input_ids` and `loss_mask`. |
 | `data.hidden_states_path` | `""` | Directory of precomputed offline feature `.ckpt` files. Selecting it makes the run offline. |
 | `data.eval_data_path` | `""` | Reserved migration field. Online evaluation is unsupported; leave it empty. |
