@@ -16,10 +16,14 @@ MAX_LENGTH="${MAX_LENGTH:-32768}"
 MAX_TOKENS="${MAX_TOKENS:-4096}"
 MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-16384}"
 STARTUP_TIMEOUT="${STARTUP_TIMEOUT:-1800}"
+ROUNDS="${ROUNDS:-1}"
+FIRST_ROUND="${FIRST_ROUND:-}"
 
 fail() { echo "$*" >&2; exit 1; }
 [[ -r "$DATA" && -d "$MODEL" ]] || fail "Check DATA and MODEL at the top of the script."
 [[ -x "$TRAIN_PYTHON" && -x "$VLLM_BIN" ]] || fail "Check TRAIN_PYTHON and VLLM_BIN."
+[[ "$ROUNDS" =~ ^[1-9][0-9]*$ ]] || fail "ROUNDS must be positive."
+[[ -z "$FIRST_ROUND" || "$FIRST_ROUND" =~ ^[1-9][0-9]*$ ]] || fail "FIRST_ROUND must be positive."
 [[ "$PER_RANK" =~ ^[1-9][0-9]*$ ]] || fail "PER_RANK must be positive."
 "$TRAIN_PYTHON" -c 'import aiohttp, tqdm'
 # Allow the shared API and client to keep thousands of connections open.
@@ -67,12 +71,18 @@ until curl -fsS --max-time 2 "$url/health" >/dev/null 2>&1; do
     sleep 2
 done
 
+round_args=(--rounds "$ROUNDS")
+if [[ -n "$FIRST_ROUND" ]]; then
+    round_args+=(--first-round "$FIRST_ROUND")
+fi
+echo "Regenerating all assistant turns: $ROUNDS trajectories per conversation"
 PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}" "$TRAIN_PYTHON" \
     "$REPO/scripts/regenerate_belle_async.py" \
     --data "$DATA" --out "$OUT" --url "$url" --model qwen3-4b \
     --dp 8 --per-rank "$PER_RANK" --max-tokens "$MAX_TOKENS" \
+    "${round_args[@]}" \
     > >(tee -a "$OUT/regen.log") 2>&1 9>&- &
 client_pid=$!
 wait "$client_pid"
 client_pid=
-echo "Completed BELLE regeneration in $OUT/train.jsonl"
+echo "Completed $ROUNDS round(s) of BELLE regeneration in $OUT"
