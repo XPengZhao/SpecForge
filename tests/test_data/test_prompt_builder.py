@@ -212,5 +212,60 @@ class TestPreparePromptTasks(unittest.TestCase):
                 )
 
 
+class TestMultipleTrainingSources(unittest.TestCase):
+    def test_directories_global_limit_and_duplicates(self):
+        from pathlib import Path
+        from specforge.data.prompt_builder import resolve_training_files
+
+        options = dict(tokenizer=None, chat_template=None, max_length=20,
+                       is_preformatted=False, train_only_last_turn=False,
+                       cache_dir=None, cache_key=None, num_proc=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b = root / "a", root / "b"
+            (a / "data").mkdir(parents=True)
+            b.mkdir()
+            _write_jsonl(a / "data/train.jsonl", [
+                {"input_ids": [1, 2], "loss_mask": [0, 1]},
+                {"input_ids": [3, 4], "loss_mask": [0, 1]},
+            ])
+            _write_jsonl(b / "train.jsonl", [
+                {"input_ids": [5, 6], "loss_mask": [0, 1]},
+                {"input_ids": [7, 8], "loss_mask": [0, 1]},
+            ])
+            tasks = prepare_prompt_tasks([str(a), str(b)], max_prompts=3, **options)
+            self.assertEqual(len(tasks), 3)
+            self.assertEqual(list(tasks[-1]["payload"]["input_ids"]), [5, 6])
+            self.assertEqual(len(prepare_prompt_tasks([str(a), str(b)], **options)), 4)
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                resolve_training_files([str(a), str(a / "data/train.jsonl")])
+            with self.assertRaises(ValueError):
+                resolve_training_files([])
+            with self.assertRaises(ValueError):
+                resolve_training_files([""])
+
+    def test_raw_sources_have_distinct_refreshable_caches(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / "a.jsonl", Path(tmp) / "b.jsonl"]
+            for path in paths:
+                _write_jsonl(path, [{"conversations": []}])
+            kwargs = dict(tokenizer=None, chat_template="qwen", max_length=20,
+                          is_preformatted=False, train_only_last_turn=False,
+                          cache_dir=tmp, cache_key="fixed", num_proc=1)
+            with patch("specforge.data.prompt_builder._prepare_raw_prompts",
+                       return_value=[{"payload": {}}]) as prepare:
+                result = prepare_prompt_tasks([str(p) for p in paths], **kwargs)
+                self.assertEqual(len(result), 2)
+                keys = [call.kwargs["cache_key"] for call in prepare.call_args_list]
+                self.assertNotEqual(keys[0], keys[1])
+                with paths[0].open("a") as out:
+                    out.write('\n')
+                prepare.reset_mock()
+                prepare_prompt_tasks([str(p) for p in paths], **kwargs)
+                self.assertNotEqual(prepare.call_args_list[0].kwargs["cache_key"], keys[0])
+                self.assertEqual(prepare.call_args_list[1].kwargs["cache_key"], keys[1])
+
+
 if __name__ == "__main__":
     unittest.main()

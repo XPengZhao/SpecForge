@@ -111,7 +111,7 @@ class ModelConfig(StrictConfigModel):
 
 class DataConfig(StrictConfigModel):
     #: online mode — raw conversation JSON/JSONL.
-    train_data_path: str = ""
+    train_data_path: str | list[str] = ""
     #: online mode — already-tokenized JSONL records.
     prompts_path: str = ""
     #: offline mode — directory of precomputed hidden-state .ckpt files.
@@ -954,7 +954,7 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
         if keys[-1] not in node:
             raise ValueError(f"override path {path!r} does not exist")
         current = node[keys[-1]]
-        if isinstance(current, (dict, list)) and value.lstrip().startswith(("[", "{")):
+        if (isinstance(current, (dict, list)) or path == "data.train_data_path") and value.lstrip().startswith(("[", "{")):
             import yaml
 
             try:
