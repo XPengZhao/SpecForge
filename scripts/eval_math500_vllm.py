@@ -224,6 +224,7 @@ async def generate(
                     ),
                     finish_reason=choice.get("finish_reason"),
                     usage=result.get("usage") or {},
+                    metrics=result.get("metrics"),
                     request_error=None,
                 )
             except Exception as exc:

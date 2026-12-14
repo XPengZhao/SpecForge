@@ -47,6 +47,8 @@ def options():
     p.add_argument("--vllm-dir", type=Path, default=Path.home() / "vllm")
     p.add_argument("--python", type=Path, help="Evaluator Python (defaults to vLLM .venv)")
     p.add_argument("--output-root", type=Path, default=Path.home() / "logs/qwen3-4b/eval/sweeps")
+    p.add_argument("--per-request-mal", action="store_true",
+                   help="Also average MAL over requests with at least one draft round")
     p.add_argument("--list", action="store_true")
     args = p.parse_args()
     if not 1 <= args.port <= 65535 or min(args.max_model_len, args.concurrency, args.startup_timeout) <= 0:
@@ -111,6 +113,8 @@ def serving(a, checkpoint, mode, directory):
            "--host", "127.0.0.1", "--port", str(a.port), "--served-model-name", "qwen3-4b",
            "--dtype", "bfloat16", "--max-model-len", str(a.max_model_len),
            "--max-num-seqs", str(a.concurrency), "--speculative-config", json.dumps(spec)]
+    if getattr(a, "per_request_mal", False):
+        cmd.extend(["--per-request-spec-decode-metrics", "summary"])
     env = dict(os.environ, VLLM_USE_V2_MODEL_RUNNER="1")
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     (directory / "serve.json").write_text(json.dumps(dict(command=cmd, gpu=env["CUDA_VISIBLE_DEVICES"]), indent=2))
@@ -171,10 +175,10 @@ def run_dataset(a, mode, dataset, out):
             raise
         if returncode:
             raise subprocess.CalledProcessError(returncode, cmd)
-    return read_metrics(dataset, out)
+    return read_metrics(dataset, out, per_request=getattr(a, "per_request_mal", False))
 
 
-def mean_token_lengths(dataset, directory):
+def mean_token_lengths(dataset, directory, *, expected_counts=None):
     filenames = {
         "mtbench": ("turn1.responses.jsonl", "turn2.responses.jsonl"),
         "math500": ("math500.responses.jsonl",),
@@ -182,9 +186,13 @@ def mean_token_lengths(dataset, directory):
     }.get("mtbench" if dataset == "mtbench-zh" else dataset, ("responses.jsonl",))
     totals = {"prompt_tokens": 0, "completion_tokens": 0}
     requests = 0
+    rounds = accepted = zero_rounds = 0
+    request_mals = []
     for filename in filenames:
         path = directory / filename
         if not path.is_file():
+            if expected_counts is not None:
+                raise ValueError(f"Missing response file: {path}")
             return dict(mean_input_tokens=None, mean_output_tokens=None)
         with path.open() as stream:
             for line in stream:
@@ -194,6 +202,23 @@ def mean_token_lengths(dataset, directory):
                 response = record.get("response", {}) if dataset == "gsm8k" else record
                 usage = response.get("usage") or {}
                 requests += 1
+                if expected_counts is not None:
+                    # GSM8K nests the response, math stores metrics directly,
+                    # and HumanEval, regen and both MT turns retain raw JSON.
+                    body = json.loads(record["raw_response"]) if record.get("raw_response") else response
+                    spec = (body.get("metrics") or {}).get("speculative_decoding")
+                    if not spec:
+                        raise ValueError(f"Missing metrics.speculative_decoding in {path}, request {requests}")
+                    n = spec["num_spec_steps"]
+                    k = spec["num_accepted_draft_tokens"]
+                    if type(n) is not int or type(k) is not int or n < 0 or not 0 <= k <= n * DRAFT_TOKENS:
+                        raise ValueError(f"Invalid speculative counters in {path}, request {requests}")
+                    rounds += n
+                    accepted += k
+                    if n:
+                        request_mals.append(1 + k / n)
+                    else:
+                        zero_rounds += 1
                 for key, total in totals.items():
                     value = usage.get(key)
                     # A partial total would understate the per-request mean.
@@ -204,10 +229,18 @@ def mean_token_lengths(dataset, directory):
     def mean(key):
         return totals[key] / requests if requests and totals[key] is not None else None
 
-    return dict(mean_input_tokens=mean("prompt_tokens"), mean_output_tokens=mean("completion_tokens"))
+    result = dict(mean_input_tokens=mean("prompt_tokens"), mean_output_tokens=mean("completion_tokens"))
+    if expected_counts is not None:
+        if (rounds, accepted) != expected_counts:
+            raise ValueError(f"Request (rounds, accepted) {(rounds, accepted)} != server {expected_counts}")
+        if not request_mals:
+            raise ValueError("No requests with draft rounds")
+        result.update(mal_per_request=sum(request_mals) / len(request_mals),
+                      mal_request_count=len(request_mals), zero_round_requests=zero_rounds)
+    return result
 
 
-def read_metrics(dataset, out):
+def read_metrics(dataset, out, *, per_request=False):
     is_math = dataset in ("aime", "math500")
     filename = f"{dataset}.json" if is_math else "acceptance.json"
     files = list(out.rglob(filename))
@@ -230,7 +263,11 @@ def read_metrics(dataset, out):
         positions = {row["position"]: row["continuous_rate"] for row in acc["positions"]}
         metrics = dict(mal=acc["mal"], acceptance_rate=acc["acceptance_rate"])
     metrics.update({f"pos-{i}": positions.get(i) for i in range(1, DRAFT_TOKENS + 1)})
-    metrics.update(mean_token_lengths(dataset, files[0].parent))
+    expected = None
+    if per_request:
+        counts = spec["counter_deltas"] if is_math else acc
+        expected = (counts["drafts" if is_math else "rounds"], counts["accepted"])
+    metrics.update(mean_token_lengths(dataset, files[0].parent, expected_counts=expected))
     if dataset == "gsm8k":
         metrics["num_shots"] = result["num_shots"]
     return metrics
