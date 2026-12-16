@@ -53,6 +53,25 @@ batch invariant 及 decode profiling。Engram 使用 Triton h4，7 个 draft tok
 `--max-model-len` 范围内。可加 `--nvml-index 7` 每 200 ms 采样指定物理 GPU
 整卡已用显存，短暂峰值可能漏采。
 
+## 稳态吞吐
+
+在原命令中增加 `--steady-state` 并使用新的输出目录。建议先跑
+`--variants markov engram --datasets gsm8k --concurrencies 16 32 64 --sessions 512 --repeats 3`。
+每组都要启用相同选项，流式返回累计 token 数会增加传输和解析开销。
+
+设本轮有 N 个会话，并发上限为 C。完成第 C 个会话时记录起点，完成第
+N − C + 1 个会话时记录终点，此时首次没有新会话可补。MT-Bench 两轮算一个会话。
+要求 N ≥ 2C，建议至少 8C。这个窗口近似客户端满载阶段，仍包括新请求的
+prefill 和调度开销，不能视为固定 GPU batch 的纯 decode。
+
+按 SSE 中每个请求的累计 completion_tokens 差值计数。在窗口内收到的 token
+都计入，包括跨越窗口的请求，最终 usage 不重复计数。旧日志无法回算该指标。
+
+- `steady_output_tps` 为窗口内的 `steady_output_tokens` 除以 `steady_seconds`。
+  汇总中 `steady_vs_markov_pct` 和 `steady_vs_ar_pct` 比较各组稳态吞吐中位数。
+- 启用后 SVG 的吞吐和相对收益使用稳态值。原有 `output_tps`、延迟和 MAL
+  仍覆盖全轮。未启用时沿用原有输出。
+
 ## 结果
 
 - summary.csv 按数据集、并发和模型汇总各轮指标的中位数。vs_ar_pct 和

@@ -3,10 +3,11 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from scripts.benchmark_dspark_e2e import (
     DATASETS,
+    SteadyWindow,
     batch,
     conversation,
     remaining_runs,
@@ -15,6 +16,22 @@ from scripts.benchmark_dspark_e2e import (
 
 
 class ServingBenchmarkTest(unittest.IsolatedAsyncioTestCase):
+    def test_steady_window_counts_only_arrivals_between_fill_and_drain(self):
+        # C=2, N=6. One long request crosses both boundaries.
+        window = SteadyWindow(6, 2)
+        with patch(
+            "scripts.benchmark_dspark_e2e.time.perf_counter", side_effect=[1, 3]
+        ):
+            for total in [10, 25, 36, 55, 65, 90]:
+                window.tokens = total
+                window.session_done()
+        self.assertEqual(
+            window.metrics(),
+            dict(steady_output_tokens=40, steady_seconds=2, steady_output_tps=20),
+        )
+        with self.assertRaises(ValueError):
+            SteadyWindow(3, 2)
+
     def test_resume_preserves_original_repeat_numbers_and_other_variants(self):
         with TemporaryDirectory() as root:
             args = SimpleNamespace(
@@ -63,13 +80,16 @@ class ServingBenchmarkTest(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         args = SimpleNamespace(mode="probabilistic", max_tokens=64, ignore_eos=False)
 
-        async def lines(steps, accepted):
-            for part in ("", "A", "BC"):
+        async def lines(steps, accepted, continuous):
+            for part, total in (("", 0), ("A", 1), ("BC", 4)):
                 choice = dict(
                     delta=dict(content=part),
                     finish_reason="stop" if part == "BC" else None,
                 )
-                yield b"data: " + json.dumps(dict(choices=[choice])).encode()
+                event = dict(choices=[choice])
+                if continuous:
+                    event["usage"] = dict(prompt_tokens=5, completion_tokens=total)
+                yield b"data: " + json.dumps(event).encode()
             usage = dict(prompt_tokens=5, completion_tokens=4)
             spec = dict(num_spec_steps=steps, num_accepted_draft_tokens=accepted)
             yield (
@@ -86,7 +106,10 @@ class ServingBenchmarkTest(unittest.IsolatedAsyncioTestCase):
             response = MagicMock()
             response.status = 200
             second = len(json["messages"]) == 3
-            response.content = lines(3, 0) if second else lines(1, 2)
+            continuous = json["stream_options"].get("continuous_usage_stats")
+            response.content = (
+                lines(3, 0, continuous) if second else lines(1, 2, continuous)
+            )
             response.__aenter__.return_value = response
             return response
 
@@ -100,3 +123,9 @@ class ServingBenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output_tps"], 4)
         self.assertEqual(result["mal"], 1.5)
         self.assertEqual(result["request_tps"], 1)
+
+        window = SteadyWindow(3, 1)
+        rows, _ = await batch(session, args, [task] * 3, 1, True, 42, window)
+        self.assertEqual(window.tokens, 24)
+        self.assertEqual(window.metrics()["steady_output_tokens"], 16)
+        self.assertEqual(len(rows), 6)

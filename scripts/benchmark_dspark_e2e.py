@@ -85,7 +85,37 @@ def load_data(args, name):
     return [items[i % len(items)] for i in range(count)]
 
 
-async def request(session, args, messages, seed, speculative):
+class SteadyWindow:
+    """Snapshot the shared SSE token counter at two session completions."""
+
+    def __init__(self, sessions, concurrency):
+        if sessions < 2 * concurrency:
+            raise ValueError("Steady TPS requires at least 2 sessions per worker")
+        self.start_at = concurrency
+        # After N-C replacements, the next completion leaves a worker idle.
+        self.stop_at = sessions - concurrency + 1
+        self.completed = self.tokens = 0
+
+    def session_done(self):
+        self.completed += 1
+        if self.completed == self.start_at:
+            self.start = time.perf_counter()
+            self.initial = self.tokens
+        elif self.completed == self.stop_at:
+            self.seconds = time.perf_counter() - self.start
+            self.count = self.tokens - self.initial
+
+    def metrics(self):
+        if self.seconds <= 0 or self.count <= 0:
+            raise ValueError("Empty steady window. Increase --sessions.")
+        return dict(
+            steady_seconds=self.seconds,
+            steady_output_tokens=self.count,
+            steady_output_tps=self.count / self.seconds,
+        )
+
+
+async def request(session, args, messages, seed, speculative, window=None):
     payload = dict(
         model="qwen3-4b",
         messages=messages,
@@ -100,6 +130,9 @@ async def request(session, args, messages, seed, speculative):
         max_tokens=args.max_tokens,
         ignore_eos=args.ignore_eos,
     )
+    if window is not None:
+        payload["stream_options"]["continuous_usage_stats"] = True
+    received = 0
     start = time.perf_counter()
     chunks, times = [], []
     usage = spec = finish = None
@@ -117,6 +150,12 @@ async def request(session, args, messages, seed, speculative):
             event = json.loads(raw)
             if "error" in event:
                 raise RuntimeError(event["error"])
+            if window is not None and event.get("choices"):
+                cumulative = (event.get("usage") or {}).get("completion_tokens")
+                if cumulative is None or cumulative < received:
+                    raise RuntimeError("Missing or invalid continuous_usage_stats")
+                window.tokens += cumulative - received
+                received = cumulative
             if event.get("usage"):
                 usage = event["usage"]
                 spec = (event.get("metrics") or {}).get("speculative_decoding")
@@ -134,6 +173,8 @@ async def request(session, args, messages, seed, speculative):
             f"Missing usage, empty output or invalid finish reason: {finish}"
         )
     tokens = usage["completion_tokens"]
+    if window is not None and received != tokens:
+        raise RuntimeError("Streaming token count differs from final usage")
     if tokens < 1:
         raise ValueError("Invalid completion token count")
     row = dict(
@@ -157,7 +198,7 @@ async def request(session, args, messages, seed, speculative):
     return "".join(chunks), row
 
 
-async def batch(session, args, tasks, concurrency, speculative, seed):
+async def batch(session, args, tasks, concurrency, speculative, seed, window=None):
     pending = iter(enumerate(tasks))
     rows = []
 
@@ -166,7 +207,7 @@ async def batch(session, args, tasks, concurrency, speculative, seed):
             history = list(messages)
             for turn in range(1, 3 if followup else 2):
                 text, row = await request(
-                    session, args, history, seed + 2 * i + turn - 1, speculative
+                    session, args, history, seed + 2 * i + turn - 1, speculative, window
                 )
                 rows.append(dict(index=i, turn=turn, **row))
                 if turn == 1 and followup:
@@ -176,6 +217,9 @@ async def batch(session, args, tasks, concurrency, speculative, seed):
                             dict(role="user", content=followup),
                         ]
                     )
+
+            if window is not None:
+                window.session_done()
 
     start = time.perf_counter()
     await asyncio.gather(*(worker() for _ in range(concurrency)))
@@ -262,6 +306,7 @@ async def measure(args, data, variant, memory, pending):
                             samples.append(memory())
                             await asyncio.sleep(0.2)
 
+                    window = SteadyWindow(len(tasks), c) if args.steady_state else None
                     sampler = asyncio.create_task(monitor())
                     try:
                         rows, seconds = await batch(
@@ -271,6 +316,7 @@ async def measure(args, data, variant, memory, pending):
                             c,
                             variant != "ar",
                             args.seed + repeat * 2 * len(tasks),
+                            window,
                         )
                     finally:
                         sampler.cancel()
@@ -285,6 +331,12 @@ async def measure(args, data, variant, memory, pending):
                     )
                     if samples:
                         result["peak_gpu_mib"] = max(samples)
+                    if window is not None:
+                        result.update(window.metrics())
+                        print(
+                            f"  Steady {result['steady_output_tps']:.2f} tok/s "
+                            f"({window.count} tokens in {window.seconds:.2f} s)"
+                        )
                     with Path(f"{prefix}-r{repeat + 1}.jsonl").open("w") as out:
                         for row in rows:
                             out.write(json.dumps(row) + "\n")
@@ -318,9 +370,17 @@ def report(root):
                 point[f"vs_{ref}_pct"] = 100 * (
                     point["output_tps"] / base["output_tps"] - 1
                 )
+                if "steady_output_tps" in point and "steady_output_tps" in base:
+                    point[f"steady_vs_{ref}_pct"] = 100 * (
+                        point["steady_output_tps"] / base["steady_output_tps"] - 1
+                    )
         gain = point.get("vs_markov_pct")
         if variant == "engram" and gain is not None:
             print(f"{name} C={c} Engram vs Markov {gain:+.2f}%")
+            if "steady_vs_markov_pct" in point:
+                print(
+                    f"  Steady Engram vs Markov {point['steady_vs_markov_pct']:+.2f}%"
+                )
     with (root / "summary.csv").open("w") as out:
         writer = csv.DictWriter(
             out, fieldnames=list(dict.fromkeys(k for p in table.values() for k in p))
@@ -333,6 +393,10 @@ def report(root):
         print("Install matplotlib and rerun --report DIR for plots")
         return
     for name in sorted({key[0] for key in table}):
+        steady = all(
+            "steady_output_tps" in p for (n, _, _), p in table.items() if n == name
+        )
+        prefix = "steady_" if steady else ""
         fig = Figure(figsize=(13, 4), layout="constrained")
         axes = fig.subplots(1, 3)
         for variant in ("ar", "markov", "engram"):
@@ -341,8 +405,12 @@ def report(root):
             )
             for ax, field, title in zip(
                 axes,
-                ("output_tps", "mean_tpot_ms", "vs_markov_pct"),
-                ("Output (tok/s)", "Mean TPOT (ms)", "Throughput vs Markov (%)"),
+                (prefix + "output_tps", "mean_tpot_ms", prefix + "vs_markov_pct"),
+                (
+                    "Steady output (tok/s)" if steady else "Output (tok/s)",
+                    "Mean TPOT (ms)",
+                    "Steady vs Markov (%)" if steady else "Throughput vs Markov (%)",
+                ),
             ):
                 pairs = [(c, p[field]) for c, p in points if p.get(field) is not None]
                 if pairs:
@@ -391,6 +459,11 @@ def main():
         help="Warmup sessions per point, 0 uses concurrency",
     )
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument(
+        "--steady-state",
+        action="store_true",
+        help="Also measure streaming output TPS after fill and before drain",
+    )
     p.add_argument("--mode", choices=MODES, default="probabilistic")
     p.add_argument("--ignore-eos", action="store_true")
     p.add_argument("--max-tokens", type=int, default=4096)
@@ -432,6 +505,10 @@ def main():
     args.concurrency = max(args.concurrencies)
     args.per_request_mal = True
     data = {name: load_data(args, name) for name in args.datasets}
+    if args.steady_state and any(
+        len(tasks) < 2 * args.concurrency for tasks in data.values()
+    ):
+        p.error(f"--steady-state requires --sessions >= {2 * args.concurrency}")
     if args.dry_run:
         return
     checkpoints = dict(ar=None, markov=args.markov, engram=args.engram)
@@ -461,6 +538,7 @@ def main():
         if not config_path.is_file():
             p.error("--resume needs the original output directory with config.json")
         old = json.loads(config_path.read_text())
+        old.setdefault("steady_state", False)
         changed = [k for k, v in json.loads(encoded).items() if old.get(k) != v]
         if changed:
             p.error("Resume configuration mismatch: " + ", ".join(changed))
