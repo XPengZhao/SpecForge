@@ -1,12 +1,43 @@
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from scripts.benchmark_dspark_e2e import DATASETS, batch, conversation, summarize
+from scripts.benchmark_dspark_e2e import (
+    DATASETS,
+    batch,
+    conversation,
+    remaining_runs,
+    summarize,
+)
 
 
 class ServingBenchmarkTest(unittest.IsolatedAsyncioTestCase):
+    def test_resume_preserves_original_repeat_numbers_and_other_variants(self):
+        with TemporaryDirectory() as root:
+            args = SimpleNamespace(
+                output=Path(root),
+                datasets=["mtbench-zh"],
+                repeats=3,
+                concurrencies=[1, 8, 16, 32],
+            )
+            rows = [
+                dict(dataset="mtbench-zh", concurrency=c, repeat=r, variant="markov")
+                for c in args.concurrencies
+                for r in range(1, 4)
+                if c < 32 or r == 1
+            ]
+            (args.output / "runs.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows)
+            )
+            self.assertEqual(
+                remaining_runs(args, "markov"),
+                {("mtbench-zh", 32, 2), ("mtbench-zh", 32, 3)},
+            )
+            self.assertEqual(len(remaining_runs(args, "engram")), 12)
+
     def test_eval_formats_do_not_leak_reference_answer(self):
         row = dict(
             turns=["Hello", "More"],

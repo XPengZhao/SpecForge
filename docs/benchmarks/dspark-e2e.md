@@ -64,6 +64,10 @@ batch invariant 及 decode profiling。Engram 使用 Triton h4，7 个 draft tok
   TTFT 计至首个非空文本块，E2EL 计至 SSE 完成，TPOT 为
   (E2EL − TTFT) / (输出 token 数 − 1)，单 token 请求不参与 TPOT。
   ITL 为相邻非空文本块间隔，可能覆盖多个 token。延迟单位均为毫秒。
-- 失败请求会中止测试，避免汇总部分成功的轮次。可用
+- 断线后若服务主进程仍在运行，每组最多自动重启一次，重新预热并重测未完成的整轮。
+  若服务已退出或再次失败，请先检查该组 serve.log。在原工作目录用原命令追加
+  `--resume`，保留原输出目录、GPU、数据和权重。脚本校验配置，按 runs.jsonl
+  跳过已完成轮次，保留原重复编号和种子。旧版输出也可续跑。请勿同时写同一个目录。
+  可用
   `"$PY" scripts/benchmark_dspark_e2e.py --report results/mtzh` 从已完成轮次重新汇总。
   请求级文件不写原文，配置和服务日志可能含本地路径，分享前请检查。

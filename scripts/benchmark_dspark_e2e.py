@@ -210,22 +210,51 @@ def summarize(rows, seconds):
     return result
 
 
-async def measure(args, data, variant, memory):
+def remaining_runs(args, variant):
+    path = args.output / "runs.jsonl"
+    done = set()
+    if path.exists():
+        for line in path.read_text().splitlines():
+            row = json.loads(line)
+            if row["variant"] != variant:
+                continue
+            key = row["dataset"], row["concurrency"], row["repeat"]
+            if key in done:
+                raise ValueError(f"Duplicate result for {variant} {key}")
+            done.add(key)
+    return {
+        (name, c, r)
+        for name in args.datasets
+        for c in args.concurrencies
+        for r in range(1, args.repeats + 1)
+    } - done
+
+
+async def measure(args, data, variant, memory, pending):
     timeout = aiohttp.ClientTimeout(total=args.timeout)
     async with aiohttp.ClientSession(
         f"http://127.0.0.1:{args.port}",
         timeout=timeout,
-        connector=aiohttp.TCPConnector(limit=args.concurrency),
+        # Retire idle sockets before vLLM's default five-second idle timeout.
+        connector=aiohttp.TCPConnector(limit=args.concurrency, keepalive_timeout=1),
     ) as session:
         for name, tasks in data.items():
             for c in args.concurrencies:
+                repeats = sorted(r for n, k, r in pending if (n, k) == (name, c))
+                if not repeats:
+                    continue
                 prefix = args.output / variant / f"{name}-c{c}"
                 print(f"{variant} {name} concurrency={c} warming up", flush=True)
                 warm = [tasks[i % len(tasks)] for i in range(args.warmup or c)]
                 await batch(
                     session, args, warm, c, variant != "ar", args.seed + 10000000
                 )
-                for repeat in range(args.repeats):
+                for number in repeats:
+                    repeat = number - 1
+                    print(
+                        f"{variant} {name} C={c} starting {number}/{args.repeats}",
+                        flush=True,
+                    )
                     samples = []
 
                     async def monitor():
@@ -333,6 +362,9 @@ def report(root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
+        "--resume", action="store_true", help="Skip completed runs in --output"
+    )
+    p.add_argument(
         "--report", type=Path, help="Regenerate CSV and plots from runs.jsonl"
     )
     p.add_argument("--vllm-dir", type=Path, default=Path.home() / "vllm")
@@ -421,19 +453,52 @@ def main():
         def memory():
             return pynvml.nvmlDeviceGetMemoryInfo(handle).used / 2**20
 
-    if args.output.exists():
-        p.error(
-            "Choose a new --output directory or use --report to summarize existing runs"
-        )
-    args.output.mkdir(parents=True)
     config = dict(vars(args), gpu=os.environ.get("CUDA_VISIBLE_DEVICES", "0"))
-    (args.output / "config.json").write_text(json.dumps(config, default=str, indent=2))
+    config.pop("resume")
+    config_path = args.output / "config.json"
+    encoded = json.dumps(config, default=str, indent=2)
+    if args.resume:
+        if not config_path.is_file():
+            p.error("--resume needs the original output directory with config.json")
+        old = json.loads(config_path.read_text())
+        changed = [k for k, v in json.loads(encoded).items() if old.get(k) != v]
+        if changed:
+            p.error("Resume configuration mismatch: " + ", ".join(changed))
+    else:
+        if args.output.exists():
+            p.error("Choose a new --output directory or add --resume")
+        args.output.mkdir(parents=True)
+        config_path.write_text(encoded)
     for variant in args.variants:
         directory = args.output / variant
-        directory.mkdir()
-        print(f"Starting {variant}, log in {directory}/serve.log", flush=True)
-        with serving(args, checkpoints[variant], args.mode, directory, benchmark=True):
-            asyncio.run(measure(args, data, variant, memory))
+        directory.mkdir(exist_ok=True)
+        for attempt in range(2):
+            pending = remaining_runs(args, variant)
+            if not pending:
+                break
+            log = directory / "serve.log"
+            print(
+                f"Starting {variant}, {len(pending)} runs left, log in {log}",
+                flush=True,
+            )
+            with serving(
+                args, checkpoints[variant], args.mode, directory, benchmark=True
+            ) as server:
+                try:
+                    asyncio.run(measure(args, data, variant, memory, pending))
+                    break
+                except aiohttp.ClientConnectionError as exc:
+                    code = server.poll()
+                    print(
+                        f"{type(exc).__name__}: {exc}. Server poll={code}, see {log}",
+                        flush=True,
+                    )
+                    if attempt or code is not None:
+                        raise
+                    print(
+                        "Restarting once and repeating the interrupted run after warmup.",
+                        flush=True,
+                    )
         report(args.output)
 
 
