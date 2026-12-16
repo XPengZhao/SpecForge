@@ -102,7 +102,7 @@ def stop_group(process):
 
 
 @contextmanager
-def serving(a, checkpoint, mode, directory):
+def serving(a, checkpoint, mode, directory, *, benchmark=False):
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", a.port))
@@ -112,10 +112,16 @@ def serving(a, checkpoint, mode, directory):
     cmd = [str(a.vllm_dir / ".venv/bin/vllm"), "serve", str(a.target),
            "--host", "127.0.0.1", "--port", str(a.port), "--served-model-name", "qwen3-4b",
            "--dtype", "bfloat16", "--max-model-len", str(a.max_model_len),
-           "--max-num-seqs", str(a.concurrency), "--speculative-config", json.dumps(spec)]
-    if getattr(a, "per_request_mal", False):
+           "--max-num-seqs", str(a.concurrency)]
+    if checkpoint is not None:
+        cmd.extend(["--speculative-config", json.dumps(spec)])
+    if checkpoint is not None and getattr(a, "per_request_mal", False):
         cmd.extend(["--per-request-spec-decode-metrics", "summary"])
     env = dict(os.environ, VLLM_USE_V2_MODEL_RUNNER="1")
+    if benchmark:
+        cmd.extend(["--no-enable-prefix-caching", "--generation-config", "vllm"])
+        env.update(VLLM_BATCH_INVARIANT="0", VLLM_DSPARK_PROFILE="0",
+                   DSPARK_TRITON_LOOKUP="1", DSPARK_ENGRAM_HEAD_GROUP="4")
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     (directory / "serve.json").write_text(json.dumps(dict(command=cmd, gpu=env["CUDA_VISIBLE_DEVICES"]), indent=2))
     log = directory / "serve.log"
