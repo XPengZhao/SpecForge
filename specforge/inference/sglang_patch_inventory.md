@@ -24,6 +24,13 @@ SGLang model-runner internals or loads a target model.
 Apply the patch with `scripts/apply_sglang_spec_capture_patch.sh`. The
 server-capture unit and GPU gates must pass before updating the SGLang pin.
 
+On the writing TP rank, a multi-request capture-only prefill stages the
+packed final hidden layer once and splits CPU views at the existing request
+offsets after the copy event completes. Mixed batches, single requests,
+disabled staging and insufficient pinned buffer space keep the per-request
+path. Set `SPEC_CAPTURE_BATCH_LAST_HIDDEN=0` before starting the server to
+disable batching. The Mooncake keys and tensor shapes are unchanged.
+
 ## Offline: dedicated local capture
 
 [`../offline_capture`](../offline_capture) is used exclusively by

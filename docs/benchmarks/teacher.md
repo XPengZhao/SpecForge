@@ -65,3 +65,9 @@ and service logs in `<budget>-<server>/logs/`. Compare the full path in
 samples/s with Student demand on the same length distribution. Confirm the
 winning budget in training with e.g. `model.sglang_max_prefill_tokens=32768`.
 Leaving this override unset preserves SGLang's default.
+
+## Compare batch and per-request transfers
+
+Reapply `bash scripts/apply_sglang_spec_capture_patch.sh` in the server
+environment after upgrading SpecForge, before starting a new server.
+Use `SPEC_CAPTURE_BATCH_LAST_HIDDEN=0` for a per-request D2H baseline.

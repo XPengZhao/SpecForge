@@ -172,10 +172,10 @@ index abba37441..701ee170e 100644
              req.tokenizer = self.tokenizer
  
 diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index a9d5f0c28..5fef350af 100644
+index a9d5f0c28..39f591f0e 100644
 --- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
 +++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-@@ -58,6 +58,29 @@ if TYPE_CHECKING:
+@@ -58,6 +58,31 @@ if TYPE_CHECKING:
  logger = logging.getLogger(__name__)
  
  
@@ -186,6 +186,8 @@ index a9d5f0c28..5fef350af 100644
 +    original synchronous pageable copy for this slice only; both paths
 +    produce the same bytes.
 +    """
++    if gpu_slice.device.type == "cpu":
++        return gpu_slice
 +    if staging is not None:
 +        try:
 +            staged = staging.stage(gpu_slice)
@@ -205,7 +207,27 @@ index a9d5f0c28..5fef350af 100644
  @dataclass(kw_only=True, slots=True, frozen=True)
  class SchedulerBatchResultProcessor:
      is_generation: bool
-@@ -257,6 +280,18 @@ class SchedulerBatchResultProcessor:
+@@ -213,4 +238,18 @@ class SchedulerBatchResultProcessor:
+             hidden_state_offset = 0
+-
++
++            # Move the packed last layer once after synchronizing the result
++            # on the writer rank, then reuse the existing per-request offsets.
++            if (
++                getattr(logits_output, "last_hidden_states", None) is not None
++                and self.output_streamer.ps.attn_tp_rank == 0
++                and len(batch.reqs) > 1
++                and all(req.spec_capture is not None for req in batch.reqs)
++            ):
++                from sglang.srt import spec_capture_sink
++
++                logits_output.last_hidden_states = spec_capture_sink.batch_last_hidden(
++                    logits_output.last_hidden_states
++                )
++
+             # Check finish conditions
+             logprob_pt = 0
+@@ -257,6 +296,18 @@ class SchedulerBatchResultProcessor:
                          )
  
                      if (
@@ -224,7 +246,7 @@ index a9d5f0c28..5fef350af 100644
                          req.return_hidden_states
                          and logits_output.hidden_states is not None
                      ):
-@@ -462,6 +497,125 @@ class SchedulerBatchResultProcessor:
+@@ -462,6 +513,116 @@ class SchedulerBatchResultProcessor:
                      f"Placeholder zeros would be appended to output_ids."
                  )
  
@@ -241,12 +263,9 @@ index a9d5f0c28..5fef350af 100644
 +        tensor slices (aux concat in ``hidden_states``, post-norm last in
 +        ``last_hidden_states``) rather than the JSON-able response payload.
 +
-+        On the sink-writing attention-TP rank the slices are staged with one
-+        async pinned D2H copy per tensor (``CaptureStaging``) instead of the
-+        synchronous pageable copy that stalls the scheduler loop; other ranks
-+        skip the copy entirely because they never sink. The staged copy is
-+        bitwise identical to ``.cpu()``; the sink waits on the staging event
-+        before reading.
++        Only the writer rank needs CPU views. Tensors already copied as
++        a batch are sliced in place. Remaining GPU slices use the per-request
++        staging path, with synchronous fallback under memory pressure.
 +        """
 +        start = hidden_state_offset
 +        end = start + len(req.origin_input_ids)
@@ -299,15 +318,9 @@ index a9d5f0c28..5fef350af 100644
 +            for entry in (*req.spec_capture_aux, *req.spec_capture_last_hidden):
 +                if isinstance(entry, spec_capture_sink.StagedCapture):
 +                    entry.wait()
-+            aux = self._join_capture_chunks(req.spec_capture_aux)
-+            last_hidden = self._join_capture_chunks(req.spec_capture_last_hidden)
-+        else:
-+            aux = torch.cat(req.spec_capture_aux, dim=0) if req.spec_capture_aux else None
-+            last_hidden = (
-+                torch.cat(req.spec_capture_last_hidden, dim=0)
-+                if req.spec_capture_last_hidden
-+                else None
-+            )
++        # Avoid torch.cat([cpu_view]) copying an entire single-chunk sample.
++        aux = self._join_capture_chunks(req.spec_capture_aux)
++        last_hidden = self._join_capture_chunks(req.spec_capture_last_hidden)
 +        try:
 +            req.spec_capture_result = sink.put_sample(
 +                req.spec_capture, aux=aux, last_hidden=last_hidden
@@ -458,10 +471,10 @@ index c7162c16d..d515b3c69 100644
          "Enable returning routed experts of each layer with responses.",
 diff --git a/python/sglang/srt/spec_capture_sink.py b/python/sglang/srt/spec_capture_sink.py
 new file mode 100644
-index 000000000..8a43a7d31
+index 000000000..dd561b8b4
 --- /dev/null
 +++ b/python/sglang/srt/spec_capture_sink.py
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,398 @@
 +# Copyright 2024 SGLang Team
 +# Licensed under the Apache License, Version 2.0 (the "License");
 +# you may not use this file except in compliance with the License.
@@ -840,3 +853,23 @@ index 000000000..8a43a7d31
 +            return None
 +        _STAGING = CaptureStaging()
 +    return _STAGING
++
++
++def batch_last_hidden(hidden: torch.Tensor) -> torch.Tensor:
++    """Stage one packed prefill. Leave per-request staging as the fallback."""
++    if not hidden.is_cuda or os.environ.get("SPEC_CAPTURE_BATCH_LAST_HIDDEN", "1") == "0":
++        return hidden
++    staging = get_staging()
++    if staging is None:
++        return hidden
++    try:
++        staged = staging.stage(hidden)
++    except Exception as exc:
++        logger.warning("spec-capture batch staging failed (%s); using slices", exc)
++        return hidden
++    if staged is None:
++        return hidden
++    # release waits on the single copy event before returning staging credit.
++    # The tensor and its storage remain owned by the batch and its CPU views.
++    staged.release()
++    return staged.tensor

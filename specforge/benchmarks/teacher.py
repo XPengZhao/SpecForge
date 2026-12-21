@@ -273,7 +273,11 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=False)
     settings = {k: v for k, v in vars(args).items() if k != "set"}
     settings.update(
-        capture_server=server.model_dump(),
+        capture_server={
+            **server.model_dump(),
+            "mem_fraction_static": server.mem_fraction_static
+            or cfg.model.sglang_mem_fraction_static,
+        },
         segment_bytes=cake.global_segment_size_bytes,
         max_length=cfg.data.max_length,
         dtype=cfg.model.torch_dtype,
@@ -334,7 +338,7 @@ def print_results(results, output):
         )
     full = [r for r in results if r["mode"] == "mooncake"]
     if full:
-        best = max(full, key=lambda r: r["samples_per_s"])
+        best = max(full, key=lambda r: (r["samples_per_s"], -r["max_prefill_tokens"]))
         print(
             f"Fastest measured full path: {best['samples_per_s']:.2f} samples/s "
             f"at model.sglang_max_prefill_tokens={best['max_prefill_tokens']}"
