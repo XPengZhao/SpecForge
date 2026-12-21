@@ -93,6 +93,7 @@ class ModelConfig(StrictConfigModel):
     sglang_enable_dp_lm_head: bool = False
     sglang_ep_size: int = Field(default=1, gt=0)
     sglang_max_running_requests: Optional[int] = Field(default=None, gt=0)
+    sglang_max_prefill_tokens: Optional[int] = Field(default=None, gt=0)
     sglang_max_total_tokens: Optional[int] = Field(default=None, gt=0)
 
     @model_validator(mode="after")

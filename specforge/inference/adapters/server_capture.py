@@ -54,6 +54,63 @@ class ServerCaptureSchema:
     passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
     attention_mask_feature: Optional[str] = None
 
+    def payload(
+        self, task: PromptTask, *, store_id: str, sample_id: str
+    ) -> Dict[str, Any]:
+        input_ids = list(task.payload["input_ids"])
+        length = len(input_ids)
+        features: Dict[str, str] = {}
+        if self.aux_feature is not None:
+            features["aux"] = self.aux_feature
+        if self.last_hidden_feature is not None:
+            features["last_hidden"] = self.last_hidden_feature
+        passthrough: List[Dict[str, Any]] = []
+        for feature_name, payload_key, trailing in self.passthrough:
+            if payload_key == "input_ids":
+                data = input_ids
+            else:
+                if payload_key not in task.payload:
+                    raise ValueError(
+                        f"task {task.task_id}: required capture payload "
+                        f"{payload_key!r} is missing"
+                    )
+                data = list(task.payload[payload_key])
+            if len(data) != length:
+                raise ValueError(
+                    f"task {task.task_id}: payload {payload_key!r} length "
+                    f"{len(data)} != input_ids length {length}"
+                )
+            passthrough.append(
+                {
+                    "name": feature_name,
+                    "data": data,
+                    "shape": [1, length, *trailing],
+                    "dtype": "int64",
+                }
+            )
+        if self.attention_mask_feature is not None:
+            passthrough.append(
+                {
+                    "name": self.attention_mask_feature,
+                    "data": [1] * length,
+                    "shape": [1, length],
+                    "dtype": "int64",
+                }
+            )
+        return {
+            "store_id": store_id,
+            "sample_id": sample_id,
+            # A task id is unique within a run, and retries happen only before
+            # its ref is committed.  Keep the generation stable so a response
+            # lost after the server write cannot strand gN when the retry writes
+            # gN+1.  The server patch replaces these deterministic keys on a
+            # retry (``replace``), bounding the attempt to one namespace.
+            "gen": 1,
+            "replace": int(task.attempt) > 0,
+            "features": features,
+            "passthrough": passthrough,
+        }
+
 
 @dataclass(frozen=True)
 class ServerCaptureFailure:
@@ -200,59 +257,9 @@ class SGLangServerCaptureAdapter:
         return dict(request_inputs)
 
     def _spec_capture_payload(self, task: PromptTask) -> Dict[str, Any]:
-        input_ids = list(task.payload["input_ids"])
-        length = len(input_ids)
-        features: Dict[str, str] = {}
-        if self.schema.aux_feature is not None:
-            features["aux"] = self.schema.aux_feature
-        if self.schema.last_hidden_feature is not None:
-            features["last_hidden"] = self.schema.last_hidden_feature
-        passthrough: List[Dict[str, Any]] = []
-        for feature_name, payload_key, trailing in self.schema.passthrough:
-            if payload_key == "input_ids":
-                data = input_ids
-            else:
-                if payload_key not in task.payload:
-                    raise ValueError(
-                        f"task {task.task_id}: required capture payload "
-                        f"{payload_key!r} is missing"
-                    )
-                data = list(task.payload[payload_key])
-            if len(data) != length:
-                raise ValueError(
-                    f"task {task.task_id}: payload {payload_key!r} length "
-                    f"{len(data)} != input_ids length {length}"
-                )
-            passthrough.append(
-                {
-                    "name": feature_name,
-                    "data": data,
-                    "shape": [1, length, *trailing],
-                    "dtype": "int64",
-                }
-            )
-        if self.schema.attention_mask_feature is not None:
-            passthrough.append(
-                {
-                    "name": self.schema.attention_mask_feature,
-                    "data": [1] * length,
-                    "shape": [1, length],
-                    "dtype": "int64",
-                }
-            )
-        return {
-            "store_id": self.store.store_id,
-            "sample_id": self._sample_id(task),
-            # A task id is unique within a run, and retries happen only before
-            # its ref is committed.  Keep the generation stable so a response
-            # lost after the server write cannot strand gN when the retry writes
-            # gN+1.  The server patch replaces these deterministic keys on a
-            # retry (``replace``), bounding the attempt to one namespace.
-            "gen": 1,
-            "replace": int(task.attempt) > 0,
-            "features": features,
-            "passthrough": passthrough,
-        }
+        return self.schema.payload(
+            task, store_id=self.store.store_id, sample_id=self._sample_id(task)
+        )
 
     # -- ref construction ------------------------------------------------------
     def _ref_from_result(

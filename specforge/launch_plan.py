@@ -359,10 +359,11 @@ def _managed_local_environment(cfg: Config) -> dict[str, str]:
     return values
 
 
-def _managed_local_services(
+def managed_local_services(
     cfg: Config,
     *,
     algorithm: "AlgorithmRegistration",
+    capture: bool = True,
 ) -> tuple[ServiceSpec, ...]:
     from specforge.training.capture_contract import resolve_server_capture_contract
 
@@ -401,7 +402,9 @@ def _managed_local_services(
         phase=0,
     )
 
-    contract = resolve_server_capture_contract(cfg, algorithm=algorithm)
+    contract = (
+        resolve_server_capture_contract(cfg, algorithm=algorithm) if capture else None
+    )
     capture_services = []
     for index, server in enumerate(managed.capture_servers):
         argv = [
@@ -435,11 +438,6 @@ def _managed_local_services(
                 "--chunked-prefill-size",
                 "-1",
                 "--disable-radix-cache",
-                "--enable-spec-capture",
-                "--spec-capture-method",
-                contract.method,
-                "--spec-capture-aux-layer-ids",
-                *[str(layer) for layer in contract.aux_layer_ids],
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -448,6 +446,16 @@ def _managed_local_services(
                 server.attention_backend or cfg.model.sglang_attention_backend,
             ]
         )
+        if contract is not None:
+            argv.extend(
+                [
+                    "--enable-spec-capture",
+                    "--spec-capture-method",
+                    contract.method,
+                    "--spec-capture-aux-layer-ids",
+                    *[str(layer) for layer in contract.aux_layer_ids],
+                ]
+            )
         for enabled, flag in (
             (cfg.model.sglang_enable_nccl_nvls, "--enable-nccl-nvls"),
             (cfg.model.sglang_enable_symm_mem, "--enable-symm-mem"),
@@ -457,6 +465,7 @@ def _managed_local_services(
                 argv.append(flag)
         for value, flag in (
             (cfg.model.sglang_max_running_requests, "--max-running-requests"),
+            (cfg.model.sglang_max_prefill_tokens, "--max-prefill-tokens"),
             (cfg.model.sglang_max_total_tokens, "--max-total-tokens"),
         ):
             if value is not None:
@@ -482,7 +491,7 @@ def _managed_local_services(
                 phase=1,
             )
         )
-    return (mooncake_service, *capture_services)
+    return (mooncake_service, *capture_services) if capture else tuple(capture_services)
 
 
 def _worker_argv(
@@ -795,7 +804,7 @@ def build_launch_plan(
             "managed_supervisor",
             "both",
             commands=(producer, consumer),
-            services=_managed_local_services(cfg, algorithm=algorithm),
+            services=managed_local_services(cfg, algorithm=algorithm),
             managed_root=deployment.control_dir,
             managed_ports=(
                 managed_local.mooncake.rpc_port,
