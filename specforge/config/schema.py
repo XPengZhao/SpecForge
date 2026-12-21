@@ -526,6 +526,8 @@ class TrainingConfig(StrictConfigModel):
     #: ``true`` saves ~2.6 GiB at 512x5x129280; ``false`` (default) disables
     #: recomputation (faster, more memory).
     recompute_loss: bool = False
+    #: Pack supervised DSpark blocks after attention, before vocabulary projection.
+    dspark_pack_valid_blocks: bool = False
     #: Activation checkpointing granularity: ``"stage"`` wraps the whole
     #: DSPark stage (attention + MoE), ``"attention"`` wraps only the
     #: attention module, ``"none"`` disables checkpointing entirely.

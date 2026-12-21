@@ -775,6 +775,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         dspark_kl_loss_alpha: float = 1.0,
         dspark_confidence_head_alpha: float = 1.0,
         recompute_loss: bool = False,
+        pack_valid_blocks: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -794,6 +795,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.dspark_kl_loss_alpha = dspark_kl_loss_alpha
         self.dspark_confidence_head_alpha = dspark_confidence_head_alpha
         self.recompute_loss = recompute_loss
+        self.pack_valid_blocks = pack_valid_blocks
 
     def _build_anchor_candidate_mask(
         self,
@@ -935,10 +937,12 @@ class OnlineDSparkModel(OnlineDFlashModel):
         probs = None
         for start in range(0, hidden.size(0), 1024):
             with region("target_lm_head_softmax"):
-                chunk = self.lm_head(hidden[start:start + 1024]).float().softmax(dim=-1)
-            if probs is None:
-                probs = chunk.new_empty((hidden.size(0), chunk.size(-1)))
-            probs[start:start + chunk.size(0)].copy_(chunk)
+                logits = self.lm_head(hidden[start:start + 1024]).float()
+                if probs is None:
+                    probs = logits.new_empty((hidden.size(0), logits.size(-1)))
+                # Write directly into the deduplicated FP32 table.
+                torch.softmax(logits, dim=-1, out=probs[start:start + logits.size(0)])
+                del logits
         return probs, inverse.reshape_as(safe_label_indices)
 
     def _pos_loss(
@@ -1204,8 +1208,6 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 loss_mask=loss_mask,
             )
 
-        with region("lm_head"):
-            logits = self.lm_head(output_hidden)
         num_blocks = anchor_positions.size(1)
         output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
         (
@@ -1223,6 +1225,37 @@ class OnlineDSparkModel(OnlineDFlashModel):
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]],
             dim=-1,
         )
+        anchor_slots = bsz * num_blocks
+        if self.training and self.pack_valid_blocks:
+            # Masks are prefix-closed. Keep entire blocks for Markov history,
+            # position weights and cumulative acceptance. Only hidden-size
+            # tensors are gathered, never [B, anchors, K, vocab] logits.
+            with region("pack_valid_blocks"):
+                rows = eval_mask[..., 0].reshape(-1).nonzero().flatten()
+                if rows.numel() == 0:
+                    # Keep a masked block so all ranks participate in backward.
+                    rows = rows.new_zeros(1)
+
+                def pack(tensor):
+                    return tensor.flatten(0, 1).index_select(0, rows).unsqueeze(0)
+
+                output_hidden_4d = pack(output_hidden_4d)
+                prev_token_ids = pack(prev_token_ids)
+                target_ids = pack(target_ids)
+                eval_mask = pack(eval_mask)
+                if target_last_hidden_states is not None:
+                    # The teacher lookup subtracts one from each label index.
+                    # Offset into the flattened batch without mixing samples.
+                    sequence = target_last_hidden_states.size(1)
+                    offsets = (rows // num_blocks).view(1, -1, 1) * sequence
+                    safe_label_indices = pack(safe_label_indices).clamp_min(1) + offsets
+                    target_last_hidden_states = (
+                        target_last_hidden_states.flatten(0, 1).unsqueeze(0)
+                    )
+                bsz, num_blocks = eval_mask.shape[:2]
+                output_hidden = output_hidden_4d.flatten(1, 2)
+        with region("lm_head"):
+            logits = self.lm_head(output_hidden)
         base_logits = logits.reshape(bsz, num_blocks, self.block_size, -1)
         with region("markov"):
             draft_logits = self.draft_model.apply_logits_head(
@@ -1240,12 +1273,12 @@ class OnlineDSparkModel(OnlineDFlashModel):
         with region("loss", timed=True):
             return self._loss_and_metrics(
                 draft_logits, target_ids, eval_mask, safe_label_indices,
-                target_last_hidden_states, confidence_pred,
+                target_last_hidden_states, confidence_pred, anchor_slots=anchor_slots,
             )
 
     def _loss_and_metrics(
         self, draft_logits, target_ids, eval_mask, safe_label_indices,
-        target_last_hidden_states, confidence_pred=None,
+        target_last_hidden_states, confidence_pred=None, *, anchor_slots=None,
     ):
         with region("target_probs"):
             unique_target_probs = self._unique_target_probs(
@@ -1273,7 +1306,9 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 stats["denoms"]["acc"] = accuracy_denom
                 position_correct = correct_3d.sum(dim=(0, 1), dtype=torch.float32)
                 position_count = eval_mask.sum(dim=(0, 1), dtype=torch.float32)
-                record_draft_positions(position_count, eval_mask.size(0) * eval_mask.size(1))
+                record_draft_positions(
+                    position_count, anchor_slots or eval_mask.size(0) * eval_mask.size(1)
+                )
                 for position in range(eval_mask.shape[-1]):
                     name = f"mtp_{position + 1}_accuracy"
                     stats["sums"][name] = position_correct[position]

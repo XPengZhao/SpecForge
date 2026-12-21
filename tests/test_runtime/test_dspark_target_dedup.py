@@ -149,3 +149,45 @@ def test_forward_routes_through_unique_projection():
     torch.testing.assert_close(
         sum(stats['sums'][f'mtp_{i + 1}_accuracy'] for i in range(m.block_size)),
         stats['sums']['acc'])
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("mode", ["original", "kl", "ce"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_pack_valid_blocks_preserves_training(tmp_path, empty, mode, dtype):
+    from tests.test_utils.test_dflash_losses import _make_dspark_model, _sample_tensors
+    from specforge.training.profiling import ProfilingOptions, StepProfiler
+
+    logits, ids, mask, hidden, anchors, keep = _sample_tensors()
+    if empty:
+        mask.zero_()
+    head = torch.nn.Linear(4, logits.size(-1), bias=False).double().requires_grad_(False)
+    m = _make_dspark_model(
+        logits, anchors, keep, lm_head=head,
+        dspark_loss_mode="kl" if mode == "kl" else "original",
+        dspark_l1_loss_alpha=0 if mode == "ce" else .9,
+        dspark_confidence_head_alpha=0 if mode == "ce" else 1,
+    )
+    m.to(dtype)
+    hidden = hidden.to(dtype)
+    output = torch.randn(2, 10, 4, dtype=dtype, requires_grad=True)
+    bias = torch.randn(13, 13, dtype=dtype, requires_grad=True)
+    m._forward_draft_blocks = lambda **kw: (anchors, keep, output)
+    m.draft_model.apply_logits_head = lambda x, prev_token_ids, **kw: x + bias[prev_token_ids]
+    m.draft_model.predict_confidence = lambda h, **kw: h[..., 0]
+    target = None if mode == "ce" else torch.randn_like(hidden)
+    shapes = []
+    head.register_forward_pre_hook(lambda _, args: shapes.append(args[0].shape))
+    dense = m(ids, hidden, mask, target)
+    dense_grad = torch.autograd.grad(dense[0], (output, bias))
+    shapes.clear()
+    m.pack_valid_blocks = True
+    profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=str(tmp_path))
+    with profiler.activate():
+        packed = m(ids, hidden, mask, target)
+    assert shapes[0] == (1, 5 if empty else 15, 4)
+    assert profiler.timing_summary(1, 1, 1)["perf/valid_anchor_pct"] == (0 if empty else 75)
+    for a, b in zip(dense, packed):
+        assert_tree(a, b)
+    for a, b in zip(dense_grad, torch.autograd.grad(packed[0], (output, bias))):
+        assert_tree(a, b)

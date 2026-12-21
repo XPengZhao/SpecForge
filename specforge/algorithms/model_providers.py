@@ -477,6 +477,7 @@ def build_dspark_model(
             dspark_kl_loss_alpha=cfg.training.dspark_kl_loss_alpha,
             dspark_confidence_head_alpha=(cfg.training.dspark_confidence_head_alpha),
             recompute_loss=cfg.training.recompute_loss,
+            pack_valid_blocks=cfg.training.dspark_pack_valid_blocks,
         ),
         target_config=_target_config,
     )
