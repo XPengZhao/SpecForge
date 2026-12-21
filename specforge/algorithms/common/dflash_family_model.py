@@ -1,7 +1,7 @@
 # coding=utf-8
 """DFlash-family training models and shared masking helpers."""
 
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -769,6 +769,13 @@ class OnlineDominoModel(OnlineDFlashModel):
         return loss, accuracy, metrics
 
 
+class _PendingDenominator(NamedTuple):
+    weights: torch.Tensor
+    local_sum: torch.Tensor
+    global_sum: torch.Tensor
+    work: "torch.distributed.Work"
+
+
 class OnlineDSparkModel(OnlineDFlashModel):
     """DSpark wrapper; objective arguments come from validated TrainingConfig."""
 
@@ -793,6 +800,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         pack_mlp: bool = False,
         pack_attention: bool = False,
         pack_context: bool = False,
+        async_denominator: bool = False,
         fuse_markov_add: bool = False,
     ):
         super().__init__(
@@ -823,6 +831,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.pack_mlp = pack_mlp
         self.pack_attention = pack_attention
         self.pack_context = pack_context
+        self.async_denominator = async_denominator
         self.fuse_markov_add = fuse_markov_add
 
     def _build_anchor_candidate_mask(
@@ -1030,6 +1039,22 @@ class OnlineDSparkModel(OnlineDFlashModel):
         accept = (1.0 - 0.5 * l1.detach()).clamp(0.0, 1.0)
         return F.binary_cross_entropy_with_logits(prediction.float(), accept, reduction="none")
 
+    @staticmethod
+    def _valid_rows(eval_mask):
+        rows = eval_mask[..., 0].reshape(-1).nonzero().flatten()
+        # Keep a masked block so empty ranks still participate in backward.
+        return rows if rows.numel() else rows.new_zeros(1)
+
+    def _start_denominator(self, eval_mask):
+        # Preserve the rank-local denominator for logging. Only the detached
+        # copy is mutated by the reduction, and no state spans microbatches.
+        with region("denominator_launch"):
+            weights = self._dspark_loss_weight_mask(eval_mask)
+            local_sum = weights.sum()
+            global_sum = local_sum.detach().clone()
+            work = torch.distributed.all_reduce(global_sum, async_op=True)
+        return _PendingDenominator(weights, local_sum, global_sum, work)
+
     def _compute_dspark_loss(
         self,
         *,
@@ -1039,10 +1064,15 @@ class OnlineDSparkModel(OnlineDFlashModel):
         confidence_pred: Optional[torch.Tensor],
         unique_target_probs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         pred_ids: Optional[torch.Tensor] = None,
+        pending: Optional[_PendingDenominator] = None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         has_target = unique_target_probs is not None
-        loss_weight_mask = self._dspark_loss_weight_mask(eval_mask)
-        ce_loss_den = loss_weight_mask.sum()
+        if pending is None:
+            loss_weight_mask = self._dspark_loss_weight_mask(eval_mask)
+            ce_loss_den = loss_weight_mask.sum()
+        else:
+            loss_weight_mask = pending.weights
+            ce_loss_den = pending.local_sum
         ce_loss_sum = loss_weight_mask.new_zeros(())
         l1_loss_sum = loss_weight_mask.new_zeros(())
         kl_loss_sum = loss_weight_mask.new_zeros(())
@@ -1197,17 +1227,22 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 self.dspark_kl_loss_alpha * kl_loss_sum
                 + self.dspark_confidence_head_alpha * confidence_loss_sum
             )
-        global_denominator = ce_loss_den.detach().clone()
         world_size = 1
-        if (
-            self.training
-            and torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-        ):
-            # Only the denominator belongs on the per-micro-batch collective
-            # path. Logging statistics stay local until the window is emitted.
-            torch.distributed.all_reduce(global_denominator)
+        if pending is not None:
+            with region("denominator_wait", timed=True):
+                pending.work.wait()
+            global_denominator = pending.global_sum
             world_size = torch.distributed.get_world_size()
+        else:
+            global_denominator = ce_loss_den.detach().clone()
+            if (
+                self.training
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            ):
+                with region("denominator_wait", timed=True):
+                    torch.distributed.all_reduce(global_denominator)
+                world_size = torch.distributed.get_world_size()
 
         # FSDP/DDP average gradients across ranks. Compensate so the gradient
         # remains sum(N_r) / sum(D_r), including unequal or empty local masks.
@@ -1252,16 +1287,23 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 "flex_attention is not available on this device; use sdpa/eager."
             )
         bsz = input_ids.shape[0]
-        layout = None
+        layout = labels = pending = head_rows = None
         pack_backbone = self.training and (self.pack_mlp or self.pack_attention)
+        overlap = (
+            self.training and self.async_denominator
+            and torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        )
         with region("draft_blocks"):
             sampled = {}
-            if pack_backbone:
-                from specforge.modeling.draft.dflash import DraftBlockLayout
-
+            if pack_backbone or overlap:
                 anchors, keep = self._sample_anchor_positions(
                     input_ids.size(1), loss_mask, input_ids.device
                 )
+                sampled.update(anchor_positions=anchors, block_keep_mask=keep)
+            if pack_backbone:
+                from specforge.modeling.draft.dflash import DraftBlockLayout
+
                 # Every kept DSpark anchor has a supervised first prediction.
                 # Compute the dynamic index once for every layer and the head.
                 rows = keep.flatten().nonzero().flatten()
@@ -1275,9 +1317,15 @@ class OnlineDSparkModel(OnlineDFlashModel):
                         pack_mlp=self.pack_mlp,
                         pack_attention=self.pack_attention,
                     )
-                sampled = dict(
-                    anchor_positions=anchors, block_keep_mask=keep, draft_layout=layout
-                )
+                sampled["draft_layout"] = layout
+            if overlap:
+                labels = self._build_dspark_labels_and_mask(input_ids, loss_mask, anchors, keep)
+                # Sum in exactly the same packed order as the synchronous path.
+                early_mask = labels[1]
+                if self.pack_valid_blocks and (not pack_backbone or layout is not None):
+                    head_rows = layout.rows if layout is not None else self._valid_rows(early_mask)
+                    early_mask = early_mask.flatten(0, 1).index_select(0, head_rows).unsqueeze(0)
+                pending = self._start_denominator(early_mask)
             if self.training and self.pack_context:
                 sampled["pack_context"] = True
             anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
@@ -1290,16 +1338,11 @@ class OnlineDSparkModel(OnlineDFlashModel):
         num_blocks = anchor_positions.size(1)
         if layout is not None and not self.pack_valid_blocks:
             output_hidden = layout.restore(output_hidden)
-        (
-            target_ids,
-            eval_mask,
-            safe_label_indices,
-        ) = self._build_dspark_labels_and_mask(
-            input_ids=input_ids,
-            loss_mask=loss_mask,
-            anchor_positions=anchor_positions,
-            block_keep_mask=block_keep_mask,
-        )
+        if labels is None:
+            labels = self._build_dspark_labels_and_mask(
+                input_ids, loss_mask, anchor_positions, block_keep_mask
+            )
+        target_ids, eval_mask, safe_label_indices = labels
         anchor_token_ids = torch.gather(input_ids, 1, anchor_positions)
         prev_token_ids = torch.cat(
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]],
@@ -1318,13 +1361,9 @@ class OnlineDSparkModel(OnlineDFlashModel):
             # position weights and cumulative acceptance. Only hidden-size
             # tensors are gathered, never [B, anchors, K, vocab] logits.
             with region("pack_valid_blocks"):
-                if packed_output:
-                    rows = layout.rows
-                else:
-                    rows = eval_mask[..., 0].reshape(-1).nonzero().flatten()
-                    if rows.numel() == 0:
-                        # Keep a masked block so all ranks participate in backward.
-                        rows = rows.new_zeros(1)
+                rows = layout.rows if packed_output else head_rows
+                if rows is None:
+                    rows = self._valid_rows(eval_mask)
 
                 def pack(tensor):
                     return tensor.flatten(0, 1).index_select(0, rows).unsqueeze(0)
@@ -1366,11 +1405,12 @@ class OnlineDSparkModel(OnlineDFlashModel):
             return self._loss_and_metrics(
                 draft_logits, target_ids, eval_mask, safe_label_indices,
                 target_last_hidden_states, confidence_pred, anchor_slots=anchor_slots,
+                pending=pending,
             )
 
     def _loss_and_metrics(
         self, draft_logits, target_ids, eval_mask, safe_label_indices,
-        target_last_hidden_states, confidence_pred=None, *, anchor_slots=None,
+        target_last_hidden_states, confidence_pred=None, *, anchor_slots=None, pending=None,
     ):
         with region("target_probs"):
             unique_target_probs = self._unique_target_probs(
@@ -1380,6 +1420,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         with region("objective"):
             loss, stats = self._compute_dspark_loss(
                 pred_ids=pred_ids,
+                pending=pending,
                 draft_logits=draft_logits,
                 target_ids=target_ids,
                 eval_mask=eval_mask,

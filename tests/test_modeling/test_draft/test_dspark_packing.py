@@ -172,3 +172,64 @@ def test_context_packing_is_training_only():
                side_effect=AssertionError("unexpected context packing")):
         m(torch.randint(31, (2, 9)), torch.randn(2, 9, 32),
           torch.ones(2, 9), torch.randn(2, 9, 16))
+
+
+def _compare_ddp_denominator(rank, init_file):
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    try:
+        torch.manual_seed(75)
+        m = make_model(pack_context=True, fused_ce_l1=True)
+        ddp = nn.parallel.DistributedDataParallel(m)
+        ids = torch.randint(31, (2, 9))
+        context = torch.randn(2, 9, 32)
+        teacher = torch.randn(2, 9, 16)
+        events = []
+        reduce = dist.all_reduce
+
+        def async_reduce(tensor, **kwargs):
+            assert tensor.numel() == 1 and kwargs["async_op"]
+            events.append("launch")
+            work = reduce(tensor, **kwargs)
+
+            class Work:
+                def wait(self):
+                    events.append("wait")
+                    return work.wait()
+
+            return Work()
+
+        m.draft_model.register_forward_pre_hook(lambda *_: events.append("backbone"))
+        m.register_forward_hook(lambda *_: events.append("done"))
+        for pack, head in [(False, False), (False, True), (True, True)]:
+            m.pack_mlp = m.pack_attention = pack
+            m.pack_valid_blocks = head
+            for n in (0, 3, 9):
+                mask = torch.zeros_like(ids)
+                mask[:, :n if rank == 0 else 7] = 1
+
+                def step():
+                    ddp.zero_grad(set_to_none=True)
+                    torch.manual_seed(51)
+                    result = ddp(ids, context, mask, teacher)
+                    result[0].backward()
+                    return result, [p.grad.clone() for p in m.parameters() if p.requires_grad]
+
+                m.async_denominator = False
+                reference = step()
+                events.clear()
+                m.async_denominator = True
+                with patch.object(dist, "all_reduce", side_effect=async_reduce):
+                    actual = step()
+                assert events == ["launch", "backbone", "wait", "done"]
+                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_async_denominator_matches_sync_ddp(tmp_path):
+    torch.multiprocessing.spawn(
+        _compare_ddp_denominator, args=(tmp_path / "denominator",), nprocs=2, join=True
+    )

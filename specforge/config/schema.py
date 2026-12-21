@@ -534,6 +534,7 @@ class TrainingConfig(StrictConfigModel):
     dspark_pack_mlp: bool = False
     dspark_pack_attention: bool = False
     dspark_pack_context: bool = False
+    dspark_async_denominator: bool = False
     dspark_fuse_markov_add: bool = False
     #: Activation checkpointing granularity: ``"stage"`` wraps the whole
     #: DSPark stage (attention + MoE), ``"attention"`` wraps only the
@@ -731,6 +732,8 @@ class Config(StrictConfigModel):
                 "online training requires deployment.mode=disaggregated; "
                 "colocated online training is no longer supported"
             )
+        if self.training.dspark_async_denominator and self.training.strategy != "dspark":
+            raise ValueError("training.dspark_async_denominator requires DSpark training")
         if self.data.dspark_supervision == "full_sequence" and (
             mode != "offline" or self.training.strategy != "dspark"
         ):

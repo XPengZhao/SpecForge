@@ -356,3 +356,19 @@ PACK_CONTEXT=true bash scripts/profile_qwen3_8b_dspark.sh
 Run `python -m pytest -q tests/test_modeling/test_draft/test_dspark_packing.py`
 to compare losses, metrics, gradients and projection sizes. The BF16
 FlexAttention backward case runs on a CUDA host with BF16 support.
+
+### Asynchronous DSpark loss normalization
+
+`training.dspark_async_denominator` starts the FP32 denominator All-Reduce
+before the backbone and waits at loss normalization. It leaves round-robin
+sample assignment unchanged. The 8B profile enables it by default. General
+training defaults to synchronous reduction.
+
+Compare steps 5–16 and the per-rank `denominator wait` in both runs.
+This measures CUDA stream time spent waiting within loss, which can be
+shorter than the full collective duration.
+
+```bash
+ASYNC_DENOMINATOR=false bash scripts/profile_qwen3_8b_dspark.sh
+ASYNC_DENOMINATOR=true bash scripts/profile_qwen3_8b_dspark.sh
+```
