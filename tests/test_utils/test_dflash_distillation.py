@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tests.test_utils.test_dflash_losses import _dflash_module
+from specforge.algorithms.common.dflash_family_model import OnlineDFlashDistillationModel
 from specforge.training.strategies.base import DFlashTrainStrategy
 from specforge.training.metric_window import MetricWindow
 
@@ -28,7 +28,7 @@ def test_distillation_matches_reference_and_has_no_anchor_gradient(mode, recompu
             (tuple(args[0].shape), args[0].is_contiguous())
         )
     )
-    model = _dflash_module.OnlineDFlashDistillationModel(
+    model = OnlineDFlashDistillationModel(
         draft,
         head,
         nn.Embedding(vocab, vocab),

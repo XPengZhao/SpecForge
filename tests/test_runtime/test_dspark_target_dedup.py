@@ -109,6 +109,23 @@ def test_bfloat16_distribution():
     torch.testing.assert_close(probs[inverse], expected, atol=1e-4, rtol=1e-3)
 
 
+def test_profile_valid_slots_with_padding_and_truncated_blocks(tmp_path):
+    from specforge.training.profiling import ProfilingOptions, StepProfiler
+    from tests.test_utils.test_dflash_losses import _make_dspark_model, _sample_tensors
+
+    logits, ids, mask, hidden, anchors, keep = _sample_tensors()
+    m = _make_dspark_model(
+        logits, anchors, keep, dspark_l1_loss_alpha=0, dspark_confidence_head_alpha=0,
+    )
+    profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=str(tmp_path))
+    with profiler.activate():
+        m(ids, hidden, mask)
+    result = profiler.timing_summary(1, 1, 1)
+    # Four anchors have valid prefix lengths 5, 3, 4 and 0.
+    assert result["perf/valid_anchor_pct"] == 75
+    assert result["perf/valid_position_pct"] == 60
+
+
 def test_forward_routes_through_unique_projection():
     from unittest.mock import patch
     from tests.test_utils.test_dflash_losses import _make_dspark_model, _sample_tensors

@@ -7,7 +7,9 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from specforge.training.profiling import ProfilingOptions, StepProfiler, region
+from specforge.training.profiling import (
+    ProfilingOptions, StepProfiler, record_draft_positions, region,
+)
 
 
 class _FakeProfiler:
@@ -27,6 +29,77 @@ class _FakeProfiler:
 
 
 class ProfilingTest(unittest.TestCase):
+    def test_cuda_memory_peaks_span_one_log_interval(self):
+        from specforge.training.assembly import _logger
+
+        gib = 1 << 30
+        with (
+            tempfile.TemporaryDirectory() as output_dir,
+            mock.patch("torch.cuda.is_initialized", return_value=True),
+            mock.patch("torch.cuda.current_device", return_value=3),
+            mock.patch("torch.cuda.reset_peak_memory_stats") as reset,
+            mock.patch("torch.cuda.max_memory_allocated", side_effect=[gib * 1.5, gib]) as allocated,
+            mock.patch("torch.cuda.max_memory_reserved", side_effect=[3 * gib, 2 * gib]) as reserved,
+        ):
+            profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=output_dir)
+            for step in (0, 0, 1, 1):
+                profiler.before_micro_step(step)
+            reset.assert_called_once_with(3)
+            allocated.assert_not_called()
+            reserved.assert_not_called()
+            first = profiler.timing_summary(2, 2, 1)
+            allocated.assert_called_once_with(3)
+            reserved.assert_called_once_with(3)
+            self.assertEqual(first["perf/peak_allocated_gib"], 1.5)
+            self.assertEqual(first["perf/peak_reserved_gib"], 3)
+            with mock.patch.dict("os.environ", RANK="0"), mock.patch("builtins.print") as log:
+                _logger(first, 2)
+            self.assertIn("peak_allocated=1.50 GiB", log.call_args.args[0])
+            self.assertIn("peak_reserved=3.00 GiB", log.call_args.args[0])
+            profiler.before_micro_step(2)
+            self.assertEqual(reset.call_args_list, [mock.call(3), mock.call(3)])
+            profiler.timing_summary(3, 1, 1)
+            path, = Path(output_dir).glob("timing_rank*.jsonl")
+            rows = [json.loads(row) for row in path.read_text().splitlines()]
+            self.assertEqual([r["peak_allocated_gib"] for r in rows], [1.5, 1])
+            self.assertEqual([r["peak_reserved_gib"] for r in rows], [3, 2])
+
+    def test_memory_stats_skip_cpu_and_disabled_timing(self):
+        for timing, initialized in [(False, True), (True, False)]:
+            with (
+                tempfile.TemporaryDirectory() as output_dir,
+                mock.patch("torch.cuda.is_initialized", return_value=initialized),
+                mock.patch("torch.cuda.reset_peak_memory_stats") as reset,
+            ):
+                profiler = StepProfiler(ProfilingOptions(timing=timing), output_dir=output_dir)
+                profiler.before_micro_step(0)
+                result = profiler.timing_summary(1, 1, 1)
+                reset.assert_not_called()
+                self.assertNotIn("perf/peak_allocated_gib", result)
+                self.assertNotIn("perf/peak_reserved_gib", result)
+
+    def test_draft_utilization_weights_slots_and_resets(self):
+        import torch
+        from specforge.training.assembly import _logger
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=output_dir)
+            record_draft_positions(torch.tensor([1, 1]), 1)  # outside training
+            with profiler.activate():
+                record_draft_positions(torch.tensor([3, 2]), 3)
+                record_draft_positions(torch.tensor([0, 0]), 1)
+            actual = profiler.timing_summary(1, 1, 1)
+            self.assertEqual(actual["perf/valid_anchor_pct"], 75)
+            self.assertEqual(actual["perf/valid_position_pct"], 62.5)
+            with mock.patch.dict("os.environ", RANK="0"), mock.patch("builtins.print") as log:
+                _logger(actual, 1)
+            self.assertIn("valid_anchors=75.0%", log.call_args.args[0])
+            self.assertIn("valid_positions=62.5%", log.call_args.args[0])
+            self.assertNotIn("perf/valid_anchor_pct", profiler.timing_summary(2, 1, 1))
+            path, = Path(output_dir).glob("timing_rank*.jsonl")
+            row = json.loads(path.read_text().splitlines()[0])
+            self.assertEqual(row["valid_position_pct"], 62.5)
+
     def test_accumulated_times_and_deferred_cuda_events(self):
         with tempfile.TemporaryDirectory() as output_dir:
             profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=output_dir)

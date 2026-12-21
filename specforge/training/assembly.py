@@ -329,6 +329,12 @@ def _logger(metrics, step):
         timing.append(f"fetch_host={perf['fetch_host_pct']:.1f}%")
         if clock == "stream":
             timing.append(f"fetch_stream={perf['fetch_stream_pct']:.1f}%")
+        if "valid_anchor_pct" in perf:
+            timing.append(f"valid_anchors={perf['valid_anchor_pct']:.1f}%")
+            timing.append(f"valid_positions={perf['valid_position_pct']:.1f}%")
+        if "peak_allocated_gib" in perf:
+            timing.append(f"peak_allocated={perf['peak_allocated_gib']:.2f} GiB")
+            timing.append(f"peak_reserved={perf['peak_reserved_gib']:.2f} GiB")
         stages = ("data_fetch", "forward", "forward_loss", "loss", "backward", "optimizer", "ack")
         durations = " ".join(
             f"{stage}={perf[key]:.1f}" for stage in stages

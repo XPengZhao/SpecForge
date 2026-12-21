@@ -1,66 +1,22 @@
 # coding=utf-8
 """Formula-level tests for DFlash/D-PACE/DSpark loss behavior.
 
-The tests load the algorithm-family models with a lightweight draft model stub
-so they can run on CPU without importing the full modeling stack.
-They still exercise the online wrappers: anchor sampling, draft
-output, and LM head output are made deterministic.
+The online wrappers use deterministic draft outputs, anchor sampling and
+LM head outputs. They share the production profiling context.
 """
 
-import importlib.util
-import sys
 import types
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-REPO = Path(__file__).resolve().parents[2]
-
-_stub_dflash_draft = types.ModuleType("specforge.modeling.draft.dflash")
-
-
-class _DFlashDraftStub(nn.Module):
-    pass
-
-
-_stub_dflash_draft.DFlashDraftModel = _DFlashDraftStub
-
-_spec = importlib.util.spec_from_file_location(
-    "specforge.algorithms.common.dflash_family_model",
-    REPO / "specforge" / "algorithms" / "common" / "dflash_family_model.py",
+from specforge.algorithms.common.dflash_family_model import (
+    OnlineDFlashModel,
+    OnlineDSparkModel,
 )
-_dflash_module = importlib.util.module_from_spec(_spec)
-
-_pkg_specforge = types.ModuleType("specforge")
-_pkg_specforge.__path__ = [str(REPO / "specforge")]
-_pkg_algorithms = types.ModuleType("specforge.algorithms")
-_pkg_algorithms.__path__ = [str(REPO / "specforge" / "algorithms")]
-_pkg_common = types.ModuleType("specforge.algorithms.common")
-_pkg_common.__path__ = [str(REPO / "specforge" / "algorithms" / "common")]
-_pkg_modeling = types.ModuleType("specforge.modeling")
-_pkg_modeling.__path__ = [str(REPO / "specforge" / "modeling")]
-_pkg_draft = types.ModuleType("specforge.modeling.draft")
-_pkg_draft.__path__ = [str(REPO / "specforge" / "modeling" / "draft")]
-
-with patch.dict(
-    sys.modules,
-    {
-        "specforge": _pkg_specforge,
-        "specforge.algorithms": _pkg_algorithms,
-        "specforge.algorithms.common": _pkg_common,
-        "specforge.algorithms.common.dflash_family_model": _dflash_module,
-        "specforge.modeling": _pkg_modeling,
-        "specforge.modeling.draft": _pkg_draft,
-        "specforge.modeling.draft.dflash": _stub_dflash_draft,
-    },
-):
-    _spec.loader.exec_module(_dflash_module)
-OnlineDFlashModel = _dflash_module.OnlineDFlashModel
-OnlineDSparkModel = _dflash_module.OnlineDSparkModel
 
 
 class _FixedDraft(nn.Module):
@@ -468,12 +424,6 @@ class TestDFlashLosses(unittest.TestCase):
                 dpace_alpha=1.5,
             )
 
-    def test_dflash_draft_stub_does_not_leak_to_sys_modules(self):
-        self.assertIsNot(
-            sys.modules.get("specforge.modeling.draft.dflash"),
-            _stub_dflash_draft,
-        )
-
     def test_dspark_ce_only_uses_next_token_labels_and_contiguous_mask(self):
         model = _make_dspark_model(
             self.logits,
@@ -634,6 +584,37 @@ class TestDFlashLosses(unittest.TestCase):
             atol=1e-6,
             check_dtype=False,
         )
+
+    def test_dspark_unbind_matches_independent_slices(self):
+        def slices(tensor, dim):
+            self.assertEqual(dim, 2)
+            return tuple(tensor[:, :, i, :] for i in range(tensor.size(dim)))
+
+        shape = (2, 3, 7)
+        ids = torch.randint(13, shape)
+        probs = torch.randn(8, 13).softmax(-1)
+        inverse = torch.randint(8, shape)
+        valid = torch.arange(7) < torch.tensor([[7, 1, 0], [0, 3, 5]])[..., None]
+        for dtype in (torch.float32, torch.bfloat16):
+            logits = torch.randn(*shape, 13, dtype=dtype, requires_grad=True)
+            confidence = torch.randn(*shape, requires_grad=True)
+            for recompute in (False, True):
+                model = _make_dspark_model(
+                    logits, self.anchors, self.keep_mask, recompute_loss=recompute,
+                    dspark_confidence_head_alpha=1.0, loss_decay_gamma=4.0,
+                )
+
+                def compute():
+                    loss, stats = model._compute_dspark_loss(
+                        draft_logits=logits, target_ids=ids, eval_mask=valid,
+                        confidence_pred=confidence, unique_target_probs=(probs, inverse),
+                    )
+                    return loss, stats, torch.autograd.grad(loss, (logits, confidence))
+
+                with self.subTest(dtype=dtype, recompute=recompute):
+                    with patch.object(torch.Tensor, "unbind", slices):
+                        reference = compute()
+                    torch.testing.assert_close(compute(), reference, rtol=0, atol=0)
 
     def test_dspark_requires_target_logits_for_l1_or_confidence(self):
         model = _make_dspark_model(

@@ -257,6 +257,17 @@ There is no extra distributed reduction. Compare the same windows across ranks.
 - `step_ms` is wall time per optimizer update. `samples_per_s_per_rank` counts
   samples consumed locally. For DP7 with a global batch of 504, the pipeline
   rate is approximately `504000 / step_ms` samples/s.
+- `valid_anchor_pct` counts the percentage of anchor slots with at least one
+  supervised prediction. `valid_position_pct` counts the percentage of all
+  prediction slots that contribute to the loss, before position decay.
+  Both use total slot counts across the rank's logging window. For example,
+  four anchors with valid prefix lengths 5, 3, 4 and 0 in five-position
+  blocks give 75% valid anchors and 60% valid positions.
+- On CUDA, `peak_allocated_gib` and `peak_reserved_gib` report the peak
+  memory used by live tensors and the peak memory held by the PyTorch
+  allocator on this rank's device. Timing resets the process's CUDA peak
+  counters before the first fetch of each logging interval. This retains
+  cached memory and excludes allocations made outside PyTorch's allocator.
 - `data_fetch_host_ms` measures time inside the iterator, including any wait
   for prefetched features, materialization and collation on the caller thread.
   `fetch_host_pct` reports its share of wall time. The CUDA event interval

@@ -1,16 +1,18 @@
 # coding=utf-8
 """DFlash-family training models and shared masking helpers."""
 
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
-from specforge.training.profiling import region
-from specforge.modeling.draft.dflash import DFlashDraftModel
+from specforge.training.profiling import record_draft_positions, region
 from specforge.algorithms.common.dspark_metrics import acceptance_stats
+
+if TYPE_CHECKING:
+    from specforge.modeling.draft.dflash import DFlashDraftModel
 
 try:
     from torch.nn.attention.flex_attention import create_block_mask
@@ -140,7 +142,7 @@ class OnlineDFlashModel(nn.Module):
 
     def __init__(
         self,
-        draft_model: DFlashDraftModel,
+        draft_model: "DFlashDraftModel",
         target_lm_head: nn.Module,
         target_embed_tokens: nn.Module,
         mask_token_id: int,
@@ -462,7 +464,7 @@ class OnlineDominoModel(OnlineDFlashModel):
 
     def __init__(
         self,
-        draft_model: DFlashDraftModel,
+        draft_model: "DFlashDraftModel",
         target_lm_head: nn.Module,
         target_embed_tokens: nn.Module,
         mask_token_id: int,
@@ -759,7 +761,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
 
     def __init__(
         self,
-        draft_model: DFlashDraftModel,
+        draft_model: "DFlashDraftModel",
         target_lm_head: nn.Module,
         target_embed_tokens: nn.Module,
         mask_token_id: int,
@@ -1040,8 +1042,9 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 "consumer receives target_last_hidden_states."
             )
 
-        for position in range(draft_logits.shape[2]):
-            dl_p = draft_logits[:, :, position, :]
+        # A single UnbindBackward assembles all position gradients. Separate
+        # slices would each scatter into the full [B, anchors, K, vocab] shape.
+        for position, dl_p in enumerate(draft_logits.unbind(dim=2)):
             # Pass teacher probabilities to the loss only when needed.
             # Acceptance metrics can still use them in CE-only training.
             target_p = None
@@ -1270,6 +1273,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 stats["denoms"]["acc"] = accuracy_denom
                 position_correct = correct_3d.sum(dim=(0, 1), dtype=torch.float32)
                 position_count = eval_mask.sum(dim=(0, 1), dtype=torch.float32)
+                record_draft_positions(position_count, eval_mask.size(0) * eval_mask.size(1))
                 for position in range(eval_mask.shape[-1]):
                     name = f"mtp_{position + 1}_accuracy"
                     stats["sums"][name] = position_correct[position]

@@ -56,6 +56,14 @@ def region(name: str, *, timed: bool = False):
     return profiler.trace(name)
 
 
+def record_draft_positions(position_count, anchors: int) -> None:
+    """Reuse the per-position accuracy denominators without a device sync."""
+    profiler = _active.get()
+    if profiler is not None and profiler.options.timing:
+        profiler._position_counts.append(position_count.detach())
+        profiler._anchor_slots += anchors
+
+
 def _rank():
     import torch.distributed as dist
 
@@ -84,6 +92,9 @@ class StepProfiler:
         self._host_ms = defaultdict(float)
         self._events = []
         self._samples = 0
+        self._position_counts = []
+        self._anchor_slots = 0
+        self._peak_device: Optional[int] = None
 
     def activate(self):
         if not self.options.timing and self._profiler is None:
@@ -157,6 +168,27 @@ class StepProfiler:
                 values[f"forward_{clock}_ms"] = (
                     values.pop(f"forward_loss_{clock}_ms") - values[f"loss_{clock}_ms"]
                 )
+        if self._peak_device is not None:
+            import torch
+
+            device = self._peak_device
+            values["peak_allocated_gib"] = torch.cuda.max_memory_allocated(device) / (1 << 30)
+            values["peak_reserved_gib"] = torch.cuda.max_memory_reserved(device) / (1 << 30)
+            self._peak_device = None
+        if self._position_counts:
+            import torch
+
+            # The validity mask is prefix-closed, so position 1 counts
+            # anchors with at least one supervised prediction. Weight by
+            # actual slots, including short batches, within this rank.
+            counts = torch.stack(self._position_counts).sum(0).cpu().tolist()
+            if self._anchor_slots and counts:
+                values["valid_anchor_pct"] = 100 * counts[0] / self._anchor_slots
+                values["valid_position_pct"] = 100 * sum(counts) / (
+                    self._anchor_slots * len(counts)
+                )
+            self._position_counts.clear()
+            self._anchor_slots = 0
         self._host_ms.clear()
         self._events.clear()
         self._samples = 0
@@ -170,6 +202,14 @@ class StepProfiler:
 
     def before_micro_step(self, completed_steps: int) -> None:
         """Start before the first micro-step of the requested optimizer step."""
+        # Keep the peak across gradient accumulation and all updates in one
+        # logging window. Reset after setup, immediately before the first fetch.
+        if self.options.timing and self._peak_device is None:
+            import torch
+
+            if torch.cuda.is_initialized():
+                self._peak_device = torch.cuda.current_device()
+                torch.cuda.reset_peak_memory_stats(self._peak_device)
         if (
             not self.options.enabled
             or self._done
@@ -227,4 +267,4 @@ class StepProfiler:
         )
 
 
-__all__ = ["ProfilingOptions", "StepProfiler", "region"]
+__all__ = ["ProfilingOptions", "StepProfiler", "record_draft_positions", "region"]
