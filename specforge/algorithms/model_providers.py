@@ -478,6 +478,7 @@ def build_dspark_model(
             dspark_confidence_head_alpha=(cfg.training.dspark_confidence_head_alpha),
             recompute_loss=cfg.training.recompute_loss,
             pack_valid_blocks=cfg.training.dspark_pack_valid_blocks,
+            fused_ce_l1=cfg.training.dspark_fused_ce_l1,
         ),
         target_config=_target_config,
     )

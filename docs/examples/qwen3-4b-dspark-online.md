@@ -293,3 +293,31 @@ backward, clipping, Muon, AdamW and acknowledgement ranges. Match CPU ranges
 to CUDA kernels and NCCL activity. With 18 microbatches per update the window
 above captures 54 microbatches per rank, starting after 30 completed updates.
 The trainer trace does not profile the separate SGLang server.
+
+### Shared-softmax DSpark loss
+
+Set `training.dspark_fused_ce_l1=true` for first-order training with the
+original CE + L1 objective. The general training default is off. The Qwen3-8B
+profiling script enables it by default. Compare runs on the same GPU layout
+and sample with
+
+```bash
+FUSED_CE_L1=false bash scripts/profile_qwen3_8b_dspark.sh
+FUSED_CE_L1=true  bash scripts/profile_qwen3_8b_dspark.sh
+```
+
+The fast path shares a native FP32 student softmax between CE and L1.
+It recovers the log normalizer from the most probable token, so a zero
+probability on the supervised token does not make CE infinite. The CE result
+uses the logits dtype. L1 and teacher probabilities stay FP32. Reductions and
+rounding can differ from the reference. Confidence targets remain detached.
+The custom backward saves the student probabilities and reads the deduplicated
+teacher table directly. Transient work is chunked in groups of 1024 rows,
+but the saved probabilities still cost four bytes per student logit.
+
+On CUDA, Inductor compiles the row operations on first use. Compare steady
+step times, loss, backward and peak memory after warmup. The reference path
+remains active for evaluation, KL, disabled L1, loss checkpointing, autocast,
+noncontiguous logits and dtypes other than BF16 or FP32. To run numerical
+checks including the CUDA kernels on the training host, use
+`python -m pytest -q tests/test_runtime/test_dspark_fused_loss.py`.

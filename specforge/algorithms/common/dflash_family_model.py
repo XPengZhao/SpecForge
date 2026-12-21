@@ -776,6 +776,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         dspark_confidence_head_alpha: float = 1.0,
         recompute_loss: bool = False,
         pack_valid_blocks: bool = False,
+        fused_ce_l1: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -796,6 +797,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.dspark_confidence_head_alpha = dspark_confidence_head_alpha
         self.recompute_loss = recompute_loss
         self.pack_valid_blocks = pack_valid_blocks
+        self.fused_ce_l1 = fused_ce_l1
 
     def _build_anchor_candidate_mask(
         self,
@@ -994,14 +996,13 @@ class OnlineDSparkModel(OnlineDFlashModel):
         else:
             kl = zeros
 
-        if cconf_p is not None:
-            accept = (1.0 - 0.5 * l1).clamp(0.0, 1.0).detach()
-            conf_err = F.binary_cross_entropy_with_logits(
-                cconf_p.float(), accept, reduction="none"
-            )  # (bsz, num_anchors)
-        else:
-            conf_err = zeros
+        conf_err = self._confidence_loss(cconf_p, l1) if cconf_p is not None else zeros
         return ce, l1, kl, conf_err
+
+    @staticmethod
+    def _confidence_loss(prediction, l1):
+        accept = (1.0 - 0.5 * l1.detach()).clamp(0.0, 1.0)
+        return F.binary_cross_entropy_with_logits(prediction.float(), accept, reduction="none")
 
     def _compute_dspark_loss(
         self,
@@ -1011,6 +1012,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         eval_mask: torch.Tensor,
         confidence_pred: Optional[torch.Tensor],
         unique_target_probs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pred_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         has_target = unique_target_probs is not None
         loss_weight_mask = self._dspark_loss_weight_mask(eval_mask)
@@ -1046,13 +1048,31 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 "consumer receives target_last_hidden_states."
             )
 
+        fused = None
+        if (
+            getattr(self, "fused_ce_l1", False)
+            and self.training
+            and self.dspark_loss_mode == "original"
+            and self.dspark_l1_loss_alpha > 0
+            and not self.recompute_loss
+            and unique_target_probs is not None
+            and draft_logits.is_contiguous()
+            and draft_logits.dtype in (torch.bfloat16, torch.float32)
+            and draft_logits.device.type in ("cpu", "cuda")
+            and not torch.is_autocast_enabled(draft_logits.device.type)
+        ):
+            from specforge.algorithms.common.dspark_loss import fused_ce_l1
+
+            with region("fused_ce_l1"):
+                fused = fused_ce_l1(draft_logits, *unique_target_probs, target_ids, pred_ids)
+
         # A single UnbindBackward assembles all position gradients. Separate
         # slices would each scatter into the full [B, anchors, K, vocab] shape.
         for position, dl_p in enumerate(draft_logits.unbind(dim=2)):
             # Pass teacher probabilities to the loss only when needed.
             # Acceptance metrics can still use them in CE-only training.
             target_p = None
-            if unique_target_probs is not None:
+            if fused is None and unique_target_probs is not None:
                 probs, inverse = unique_target_probs
                 target_p = probs.index_select(0, inverse[:, :, position].reshape(-1)).reshape(
                     *inverse.shape[:2], probs.size(-1)
@@ -1064,7 +1084,12 @@ class OnlineDSparkModel(OnlineDFlashModel):
             )
             wmask_p = loss_weight_mask[..., position]
 
-            if self.recompute_loss:
+            if fused is not None:
+                ce_p, l1_p = fused[0][..., position], fused[1][..., position]
+                kl_p = torch.zeros_like(l1_p)
+                if cconf_p is not None:
+                    conf_err_p = self._confidence_loss(cconf_p, l1_p)
+            elif self.recompute_loss:
                 ce_p, l1_p, kl_p, conf_err_p = _grad_checkpoint(
                     self._pos_loss,
                     dl_p,
@@ -1083,7 +1108,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
             ce_loss_sum = ce_loss_sum + ce_position_sum
             position_losses = {"ce": ce_position_sum}
 
-            if tl_p is not None:
+            if fused is not None or tl_p is not None:
                 l1_position_sum = (l1_p * wmask_p).sum()
                 kl_position_sum = (kl_p * wmask_p).sum()
                 l1_loss_sum = l1_loss_sum + l1_position_sum
@@ -1096,7 +1121,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 with torch.no_grad():
                     # Reuse the loss's L1 when available; KL/CE-only runs
                     # still need actual distribution overlap for this metric.
-                    if tl_p is not None and (
+                    if (
                         (self.dspark_loss_mode == "original" and self.dspark_l1_loss_alpha > 0)
                         or cconf_p is not None
                         or not self.training
@@ -1284,19 +1309,19 @@ class OnlineDSparkModel(OnlineDFlashModel):
             unique_target_probs = self._unique_target_probs(
                 target_last_hidden_states, safe_label_indices,
             )
+        pred_ids = draft_logits.argmax(dim=-1).reshape(-1)
         with region("objective"):
             loss, stats = self._compute_dspark_loss(
+                pred_ids=pred_ids,
                 draft_logits=draft_logits,
                 target_ids=target_ids,
                 eval_mask=eval_mask,
                 confidence_pred=confidence_pred,
                 unique_target_probs=unique_target_probs,
             )
-        flat_logits = draft_logits.reshape(-1, draft_logits.size(-1))
         flat_targets = target_ids.reshape(-1)
         binary_eval_mask = eval_mask.reshape(-1)
         with torch.no_grad():
-            pred_ids = torch.argmax(flat_logits, dim=-1)
             correct = (pred_ids == flat_targets) & binary_eval_mask
             accuracy_denom = binary_eval_mask.to(torch.float32).sum()
             accuracy = correct.sum().float() / (accuracy_denom + 1e-6)

@@ -528,6 +528,8 @@ class TrainingConfig(StrictConfigModel):
     recompute_loss: bool = False
     #: Pack supervised DSpark blocks after attention, before vocabulary projection.
     dspark_pack_valid_blocks: bool = False
+    #: Share FP32 softmax for original DSpark CE/L1 training.
+    dspark_fused_ce_l1: bool = False
     #: Activation checkpointing granularity: ``"stage"`` wraps the whole
     #: DSPark stage (attention + MoE), ``"attention"`` wraps only the
     #: attention module, ``"none"`` disables checkpointing entirely.
