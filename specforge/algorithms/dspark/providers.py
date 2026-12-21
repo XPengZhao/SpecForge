@@ -58,7 +58,7 @@ def build_step(wrapped_model, *, target_head=None, **_options):
     return DSparkTrainStrategy(wrapped_model)
 
 
-def resume_contract(_config, draft_model, training_model):
+def resume_contract(config, draft_model, training_model):
     """Persist resolved DSpark model, sampling, and objective semantics."""
 
     draft_layers = getattr(draft_model, "mtp", None)
@@ -72,6 +72,8 @@ def resume_contract(_config, draft_model, training_model):
         "dspark_target_layer_ids": tuple(
             int(layer_id) for layer_id in draft_model.target_layer_ids
         ),
+        "dspark_sample_from_anchor": getattr(draft_model, "sample_from_anchor", True),
+        "dspark_pos0_no_markov": bool(getattr(draft_model, "pos0_no_markov", False)),
         "dspark_block_size": int(training_model.block_size),
         "dspark_mask_token_id": int(training_model.mask_token_id),
         "dspark_context_window": getattr(draft_model, "context_window", None),
@@ -93,13 +95,33 @@ def resume_contract(_config, draft_model, training_model):
     if str(training_model.dspark_loss_mode) == "kl":
         contract["dspark_loss_mode"] = "kl"
         contract["dspark_kl_loss_alpha"] = float(training_model.dspark_kl_loss_alpha)
+    if str(training_model.dspark_loss_mode) == "lk":
+        contract["dspark_loss_mode"] = "lk"
+        contract["dspark_lk_loss_type"] = str(training_model.dspark_lk_loss_type)
+        contract["dspark_lk_loss_alpha"] = float(training_model.dspark_lk_loss_alpha)
+        contract["dspark_lk_kl_scale"] = float(training_model.dspark_lk_kl_scale)
+        contract["dspark_lk_kl_decay"] = float(training_model.dspark_lk_kl_decay)
+    if getattr(draft_model, "requires_engram_history", False):
+        contract["dspark_engram_table_5x_lr"] = config.training.dspark_engram_table_5x_lr
+        contract["dspark_train_engram_only"] = config.training.dspark_train_engram_only
+        contract["dspark_engram"] = dict(draft_model.config.dflash_config["engram"])
+    tau_alpha = float(getattr(training_model, "dspark_tau_loss_alpha", 0.0))
+    if tau_alpha > 0:
+        contract["dspark_tau_loss_alpha"] = tau_alpha
+        contract["dspark_tau_objective_version"] = "mean_valid_block_prefix_deficit_v1"
     return contract
 
 
 def build_draft(config, draft_config):
     from specforge.algorithms.model_providers import build_registered_draft
 
-    return build_registered_draft(config, draft_config)
+    draft = build_registered_draft(config, draft_config)
+    if config.training.dspark_train_engram_only:
+        if not getattr(draft, "requires_engram_history", False):
+            raise ValueError("training.dspark_train_engram_only requires an Engram Markov head")
+        draft.requires_grad_(False)
+        draft.markov_head.memory.requires_grad_(True)
+    return draft
 
 
 def apply_draft_overrides(config, draft_config):

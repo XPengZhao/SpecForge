@@ -36,7 +36,13 @@ from specforge.training.controller import TrainerController, TrainerCore
 _DATA_POSITION_RESET_KEYS = frozenset(
     {"dataset_size", "source_dataset_size", "sampler_shuffle"}
 )
-_LEGACY_RESUME_CONTRACT_DEFAULTS = {"sampler_shuffle": True}
+_LEGACY_RESUME_CONTRACT_DEFAULTS = {
+    "sampler_shuffle": True,
+    "dspark_sample_from_anchor": True,
+    "dspark_pos0_no_markov": False,
+    "dspark_train_engram_only": False,
+    "dspark_engram_table_5x_lr": False,
+}
 
 logger = logging.getLogger(__name__)
 

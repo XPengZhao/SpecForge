@@ -333,7 +333,7 @@ loss settings fixed when comparing them.
 | `training.dspark_pack_mlp` | `PACK_MLP` | Run the MLP on retained draft blocks. |
 | `training.dspark_pack_attention` | `PACK_ATTENTION` | Run draft Q/K/V and output projections on retained blocks. |
 | `training.dspark_pack_context` | `PACK_CONTEXT` | Skip unused rows in context projection, normalization and per-layer K/V projection. |
-| `training.dspark_fuse_markov_add` | `FUSE_MARKOV_ADD` | Use `torch.addmm` for the vanilla Markov projection and base logits. |
+| `training.dspark_fuse_markov_add` | `FUSE_MARKOV_ADD` | Use `torch.addmm` for the vanilla or Engram-corrected Markov projection and base logits. |
 
 Packing keeps every position in a retained block because positions within
 the block attend to one another. The residual stream stays packed across
@@ -372,3 +372,21 @@ shorter than the full collective duration.
 ASYNC_DENOMINATOR=false bash scripts/profile_qwen3_8b_dspark.sh
 ASYNC_DENOMINATOR=true bash scripts/profile_qwen3_8b_dspark.sh
 ```
+
+### Qwen3-8B Markov-Engram
+
+Run both profiles on the same rollout files with two teachers, six students,
+four samples per rank and 21 accumulation steps (global batch 504).
+
+```bash
+bash scripts/profile_qwen3_8b_dspark.sh
+ENGRAM=true bash scripts/profile_qwen3_8b_dspark.sh
+```
+
+The second run selects the 1.3M Markov-Engram recipe and sets
+`training.dspark_engram_table_5x_lr=true` for the lookup tables.
+Set `ENGRAM_TABLE_5X_LR=false` to use the base learning rate instead.
+For full training, pass the desired table LR and packing switches explicitly.
+History is hashed per sample before packing. The fused Markov projection
+uses the corrected latent. The optional extra-anchor variant
+(`sample_from_anchor=false`) keeps dense backbone blocks.

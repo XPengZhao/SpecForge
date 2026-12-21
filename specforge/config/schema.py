@@ -513,13 +513,24 @@ class TrainingConfig(StrictConfigModel):
     dpace_alpha: float = 0.5
     lambda_base_start: float = 1.0
     lambda_base_decay_ratio: float = 0.5
-    #: Muon for Qwen DFlash/DSpark backbone matrices; AdamW for norms and heads.
-    #: Retain the original DSpark option name for existing training scripts.
+    #: Freeze the existing DSpark draft and optimize only markov_head.memory.
+    dspark_train_engram_only: bool = False
+    #: Use Muon for Qwen DFlash/DSpark backbone linear weights (unsharded matrices).
     dspark_backbone_muon: bool = False
-    dspark_loss_mode: Literal["original", "kl"] = "original"
+    #: Apply 5x learning rate and zero weight decay to the Engram lookup embeddings.
+    dspark_engram_table_5x_lr: bool = False
+    dspark_loss_mode: Literal["original", "kl", "lk"] = "original"
     dspark_ce_loss_alpha: float = Field(default=0.1, ge=0.0)
     dspark_l1_loss_alpha: float = Field(default=0.9, ge=0.0)
     dspark_kl_loss_alpha: float = Field(default=1.0, ge=0.0)
+    #: LK objective variant for ``dspark_loss_mode="lk"``: ``"alpha"`` maximizes
+    #: the expected acceptance rate (-log), ``"lambda"`` adaptively mixes the KL
+    #: loss with the acceptance gap per position.
+    dspark_lk_loss_type: Optional[Literal["alpha", "lambda"]] = None
+    dspark_lk_loss_alpha: float = Field(default=1.0, ge=0.0)
+    dspark_lk_kl_scale: float = Field(default=1.0, ge=0.0)
+    dspark_lk_kl_decay: float = Field(default=1.0, ge=0.0)
+    dspark_tau_loss_alpha: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     dspark_confidence_head_alpha: float = Field(default=1.0, ge=0.0)
     #: Recompute the per-position DSpark loss (CE + L1 + confidence) under
     #: gradient checkpointing in backward to cut the loss-step memory peak.
@@ -589,10 +600,20 @@ class TrainingConfig(StrictConfigModel):
     def _validate_training_shape(self):
         if self.dspark_backbone_muon and (
             self.strategy not in {"dflash", "dspark"}
+            or self.dspark_train_engram_only
             or self.fsdp_sharding != "NO_SHARD"
         ):
             raise ValueError(
                 "training.dspark_backbone_muon requires DFlash/DSpark training with NO_SHARD"
+            )
+        if self.dspark_engram_table_5x_lr and self.strategy != "dspark":
+            raise ValueError("training.dspark_engram_table_5x_lr requires strategy=dspark")
+        if self.dspark_train_engram_only and self.strategy != "dspark":
+            raise ValueError("training.dspark_train_engram_only requires strategy=dspark")
+        if (self.dspark_loss_mode == "lk") != (self.dspark_lk_loss_type is not None):
+            raise ValueError(
+                "training.dspark_lk_loss_type requires dspark_loss_mode='lk' "
+                "(and vice versa)"
             )
         if self.resume_learning_rate is not None and self.resume_from is None:
             raise ValueError(

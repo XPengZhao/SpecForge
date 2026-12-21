@@ -186,7 +186,10 @@ def build_registered_draft(cfg: Config, draft_config: PretrainedConfig):
     from transformers import initialization as hf_init
 
     draft_config._attn_implementation = cfg.training.attention_backend
-    if cfg.model.draft_checkpoint_path:
+    # Vanilla -> Engram warm starts load only the shared tensors. The new
+    # memory still needs real table/Q/K initialization and a zero value map.
+    head_type = (getattr(draft_config, "dflash_config", None) or {}).get("markov_head_type")
+    if cfg.model.draft_checkpoint_path and str(head_type).lower() != "engram":
         with hf_init.no_init_weights():
             draft_model = AutoDraftModel.from_config(
                 draft_config,
@@ -472,9 +475,14 @@ def build_dspark_model(
         lambda common: OnlineDSparkModel(
             **common,
             dspark_loss_mode=cfg.training.dspark_loss_mode,
+            dspark_tau_loss_alpha=cfg.training.dspark_tau_loss_alpha,
             dspark_ce_loss_alpha=cfg.training.dspark_ce_loss_alpha,
             dspark_l1_loss_alpha=cfg.training.dspark_l1_loss_alpha,
             dspark_kl_loss_alpha=cfg.training.dspark_kl_loss_alpha,
+            dspark_lk_loss_alpha=cfg.training.dspark_lk_loss_alpha,
+            dspark_lk_loss_type=cfg.training.dspark_lk_loss_type,
+            dspark_lk_kl_scale=cfg.training.dspark_lk_kl_scale,
+            dspark_lk_kl_decay=cfg.training.dspark_lk_kl_decay,
             dspark_confidence_head_alpha=(cfg.training.dspark_confidence_head_alpha),
             recompute_loss=cfg.training.recompute_loss,
             pack_valid_blocks=cfg.training.dspark_pack_valid_blocks,

@@ -1,6 +1,7 @@
 # coding=utf-8
 """DFlash-family training models and shared masking helpers."""
 
+import math
 from typing import TYPE_CHECKING, Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
@@ -9,7 +10,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from specforge.training.profiling import record_draft_positions, region
-from specforge.algorithms.common.dspark_metrics import acceptance_stats
+from specforge.algorithms.common.dspark_metrics import acceptance_stats, tau_loss_terms
 
 if TYPE_CHECKING:
     from specforge.modeling.draft.dflash import DFlashDraftModel
@@ -165,6 +166,7 @@ class OnlineDFlashModel(nn.Module):
         self.lm_head = target_lm_head
         self.embed_tokens = target_embed_tokens
         self.block_size = block_size
+        self.query_block_size = block_size
         self.mask_token_id = mask_token_id
         self.attention_backend = attention_backend
         self.num_anchors = num_anchors
@@ -214,14 +216,14 @@ class OnlineDFlashModel(nn.Module):
         """Create absolute position IDs for parallel draft blocks."""
         bsz, n_blocks = anchor_positions.shape
         device = anchor_positions.device
-        offsets = torch.arange(self.block_size, device=device).view(1, 1, -1)
+        offsets = torch.arange(self.query_block_size, device=device).view(1, 1, -1)
         pos_ids = anchor_positions.unsqueeze(-1) + offsets
         return pos_ids.view(bsz, -1)
 
     def _create_noise_embed(self, input_ids, anchor_positions, block_keep_mask):
         bsz, seq_len = input_ids.shape
         n = anchor_positions.shape[1]
-        bs = self.block_size
+        bs = self.query_block_size
         device = input_ids.device
 
         noise_ids = torch.full(
@@ -314,7 +316,7 @@ class OnlineDFlashModel(nn.Module):
                     anchor_positions=anchor_positions,
                     block_keep_mask=block_keep_mask,
                     S=seq_len,
-                    block_size=self.block_size,
+                    block_size=self.query_block_size,
                     device=device,
                     context_window=getattr(self.draft_model, "context_window", None),
                 )
@@ -323,7 +325,7 @@ class OnlineDFlashModel(nn.Module):
                     anchor_positions=anchor_positions,
                     block_keep_mask=block_keep_mask,
                     S=seq_len,
-                    block_size=self.block_size,
+                    block_size=self.query_block_size,
                     device=device,
                     context_window=getattr(self.draft_model, "context_window", None),
                 )
@@ -345,6 +347,12 @@ class OnlineDFlashModel(nn.Module):
             attention_mask=dflash_attn_mask,
             **layout_args,
         )
+        if self.query_block_size != self.block_size:
+            # Drop each block's anchor after attention, before any prediction head.
+            blocks = output_hidden.unflatten(
+                1, (anchor_positions.size(1), self.query_block_size)
+            )
+            output_hidden = blocks[:, :, 1:].flatten(1, 2)
         return anchor_positions, block_keep_mask, output_hidden
 
     def forward(
@@ -793,7 +801,12 @@ class OnlineDSparkModel(OnlineDFlashModel):
         dspark_ce_loss_alpha: float = 0.1,
         dspark_l1_loss_alpha: float = 0.9,
         dspark_kl_loss_alpha: float = 1.0,
+        dspark_lk_loss_alpha: float = 1.0,
+        dspark_lk_loss_type: Optional[str] = None,
+        dspark_lk_kl_scale: float = 1.0,
+        dspark_lk_kl_decay: float = 1.0,
         dspark_confidence_head_alpha: float = 1.0,
+        dspark_tau_loss_alpha: float = 0.0,
         recompute_loss: bool = False,
         pack_valid_blocks: bool = False,
         fused_ce_l1: bool = False,
@@ -814,11 +827,35 @@ class OnlineDSparkModel(OnlineDFlashModel):
             loss_decay_gamma=loss_decay_gamma,
             loss_type="dflash",
         )
+        if not getattr(draft_model, "sample_from_anchor", True):
+            self.query_block_size = block_size + 1
         self.loss_type = "dspark"
+        if not math.isfinite(dspark_tau_loss_alpha) or dspark_tau_loss_alpha < 0:
+            raise ValueError("dspark_tau_loss_alpha must be finite and >= 0")
+        self.dspark_tau_loss_alpha = float(dspark_tau_loss_alpha)
         self.dspark_loss_mode = dspark_loss_mode
         self.dspark_ce_loss_alpha = dspark_ce_loss_alpha
         self.dspark_l1_loss_alpha = dspark_l1_loss_alpha
         self.dspark_kl_loss_alpha = dspark_kl_loss_alpha
+        if self.dspark_loss_mode == "lk":
+            if dspark_lk_loss_type not in ("alpha", "lambda"):
+                raise ValueError(
+                    "dspark_loss_mode='lk' requires dspark_lk_loss_type "
+                    "in {'alpha', 'lambda'}"
+                )
+        elif dspark_lk_loss_type is not None:
+            raise ValueError("dspark_lk_loss_type requires dspark_loss_mode='lk'")
+        for name, value in (
+            ("dspark_lk_loss_alpha", dspark_lk_loss_alpha),
+            ("dspark_lk_kl_scale", dspark_lk_kl_scale),
+            ("dspark_lk_kl_decay", dspark_lk_kl_decay),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and >= 0")
+        self.dspark_lk_loss_alpha = float(dspark_lk_loss_alpha)
+        self.dspark_lk_loss_type = dspark_lk_loss_type
+        self.dspark_lk_kl_scale = float(dspark_lk_kl_scale)
+        self.dspark_lk_kl_decay = float(dspark_lk_kl_decay)
         self.dspark_confidence_head_alpha = dspark_confidence_head_alpha
         self.recompute_loss = recompute_loss
         self.pack_valid_blocks = pack_valid_blocks
@@ -997,6 +1034,9 @@ class OnlineDSparkModel(OnlineDFlashModel):
         vocab = dl_p.size(-1)
 
         zeros = dl_p[..., 0].float().new_zeros((bsz, num_anchors))
+        kl = zeros
+        lk = zeros
+        acceptance = zeros
         if self.dspark_loss_mode == "original":
             # Flatten to 2D for cross_entropy: some PyTorch versions reject a
             # 3D-logit / 2D-target pair with "expected target size [.., V]".
@@ -1012,14 +1052,38 @@ class OnlineDSparkModel(OnlineDFlashModel):
             target_probs is not None
             and (
                 (self.dspark_loss_mode == "original" and self.dspark_l1_loss_alpha > 0)
+                or self.dspark_tau_loss_alpha > 0
                 or cconf_p is not None
                 or not self.training
             )
         )
+        draft_probs = None
+        if needs_l1 or self.dspark_loss_mode == "lk":
+            draft_probs = torch.softmax(dl_p.float(), dim=-1)
         if needs_l1:
-            l1 = (torch.softmax(dl_p.float(), dim=-1) - target_probs).abs().sum(dim=-1)
+            l1 = (draft_probs - target_probs).abs().sum(dim=-1)
         else:
             l1 = zeros
+
+        if self.dspark_loss_mode == "lk":
+            if target_probs is None:
+                raise ValueError("LK loss requires target probabilities")
+            # Same expected-acceptance definition as core.lk_loss:
+            # sum(min(target_p, draft_p)) per position.
+            acceptance = torch.minimum(target_probs, draft_probs).sum(dim=-1)
+            if self.dspark_lk_loss_type == "lambda":
+                student_log_probs = F.log_softmax(dl_p.float(), dim=-1)
+                kl = F.kl_div(
+                    student_log_probs,
+                    target_probs,
+                    reduction="none",
+                ).sum(dim=-1)
+                kl_weight = self.dspark_lk_kl_scale * torch.exp(
+                    -self.dspark_lk_kl_decay * acceptance.detach()
+                )
+                lk = kl_weight * kl + (1.0 - kl_weight) * (1.0 - acceptance)
+            else:
+                lk = -torch.log(acceptance.clamp_min(1e-8))
 
         if self.dspark_loss_mode == "kl" and target_probs is not None:
             student_log_probs = F.log_softmax(dl_p.float(), dim=-1)
@@ -1028,11 +1092,11 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 target_probs,
                 reduction="none",
             ).sum(dim=-1)
-        else:
+        elif self.dspark_loss_mode != "lk":
             kl = zeros
 
         conf_err = self._confidence_loss(cconf_p, l1) if cconf_p is not None else zeros
-        return ce, l1, kl, conf_err
+        return ce, l1, kl, lk, conf_err, acceptance
 
     @staticmethod
     def _confidence_loss(prediction, l1):
@@ -1076,25 +1140,30 @@ class OnlineDSparkModel(OnlineDFlashModel):
         ce_loss_sum = loss_weight_mask.new_zeros(())
         l1_loss_sum = loss_weight_mask.new_zeros(())
         kl_loss_sum = loss_weight_mask.new_zeros(())
+        lk_loss_sum = loss_weight_mask.new_zeros(())
         confidence_loss_sum = loss_weight_mask.new_zeros(())
         confidence_mae_sum = loss_weight_mask.new_zeros(())
         metric_sums = {}
         metric_denoms = {}
         accept_rates = []
+        tau_accept_rates = []
         use_confidence_loss = (
             confidence_pred is not None and self.dspark_confidence_head_alpha > 0
         )
         needs_target_distribution = (
             self.dspark_loss_mode == "kl"
+            or self.dspark_loss_mode == "lk"
             or self.dspark_l1_loss_alpha > 0
+            or self.dspark_tau_loss_alpha > 0
             or use_confidence_loss
             or not self.training
         )
         if (
             not has_target
             and (
-                self.dspark_loss_mode == "kl"
+                self.dspark_loss_mode in ("kl", "lk")
                 or self.dspark_l1_loss_alpha > 0
+                or self.dspark_tau_loss_alpha > 0
                 or use_confidence_loss
             )
         ):
@@ -1142,11 +1211,11 @@ class OnlineDSparkModel(OnlineDFlashModel):
 
             if fused is not None:
                 ce_p, l1_p = fused[0][..., position], fused[1][..., position]
-                kl_p = torch.zeros_like(l1_p)
+                kl_p = lk_p = torch.zeros_like(l1_p)
                 if cconf_p is not None:
                     conf_err_p = self._confidence_loss(cconf_p, l1_p)
             elif self.recompute_loss:
-                ce_p, l1_p, kl_p, conf_err_p = _grad_checkpoint(
+                ce_p, l1_p, kl_p, lk_p, conf_err_p, acc_p = _grad_checkpoint(
                     self._pos_loss,
                     dl_p,
                     tl_p,
@@ -1155,14 +1224,21 @@ class OnlineDSparkModel(OnlineDFlashModel):
                     use_reentrant=False,
                 )
             else:
-                ce_p, l1_p, kl_p, conf_err_p = self._pos_loss(
+                ce_p, l1_p, kl_p, lk_p, conf_err_p, acc_p = self._pos_loss(
                     dl_p, tl_p, tids_p, cconf_p
                 )
+
+            if self.dspark_tau_loss_alpha > 0:
+                tau_accept_rates.append((1.0 - 0.5 * l1_p).clamp(0.0, 1.0))
 
             ce_position_sum = (ce_p * wmask_p).sum()
             position_denom = wmask_p.sum()
             ce_loss_sum = ce_loss_sum + ce_position_sum
             position_losses = {"ce": ce_position_sum}
+            if self.dspark_loss_mode == "lk":
+                lk_position_sum = (lk_p * wmask_p).sum()
+                lk_loss_sum = lk_loss_sum + lk_position_sum
+                position_losses["lk"] = lk_position_sum
 
             if fused is not None or tl_p is not None:
                 l1_position_sum = (l1_p * wmask_p).sum()
@@ -1171,25 +1247,35 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 kl_loss_sum = kl_loss_sum + kl_position_sum
                 position_losses.update(l1=l1_position_sum, kl=kl_position_sum)
             else:
+                l1_position_sum = l1_p.new_zeros(())
                 kl_position_sum = kl_p.new_zeros(())
 
             if has_target:
                 with torch.no_grad():
                     # Reuse the loss's L1 when available; KL/CE-only runs
                     # still need actual distribution overlap for this metric.
-                    if (
-                        (self.dspark_loss_mode == "original" and self.dspark_l1_loss_alpha > 0)
-                        or cconf_p is not None
-                        or not self.training
-                    ):
-                        metric_l1 = l1_p.detach()
+                    if self.dspark_loss_mode == "lk":
+                        # The LK objective's per-position acceptance is the
+                        # direct metric; the L1-based surrogate below would
+                        # double-count here.
+                        accept_rates.append(acc_p.detach().clamp(0.0, 1.0))
                     else:
-                        metric_l1 = (dl_p.float().softmax(dim=-1) - target_p).abs().sum(dim=-1)
-                    accept_rates.append((1.0 - 0.5 * metric_l1).clamp(0.0, 1.0))
+                        if (
+                            (self.dspark_loss_mode == "original" and self.dspark_l1_loss_alpha > 0)
+                            or self.dspark_tau_loss_alpha > 0
+                            or cconf_p is not None
+                            or not self.training
+                        ):
+                            metric_l1 = l1_p.detach()
+                        else:
+                            metric_l1 = (dl_p.float().softmax(dim=-1) - target_p).abs().sum(dim=-1)
+                        accept_rates.append((1.0 - 0.5 * metric_l1).clamp(0.0, 1.0))
 
             position_sum = (
                 ce_position_sum
                 if self.dspark_loss_mode == "original"
+                else lk_position_sum
+                if self.dspark_loss_mode == "lk"
                 else kl_position_sum
             )
             if self.training:
@@ -1222,11 +1308,21 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 + self.dspark_l1_loss_alpha * l1_loss_sum
                 + self.dspark_confidence_head_alpha * confidence_loss_sum
             )
+        elif self.dspark_loss_mode == "lk":
+            objective_sum = (
+                self.dspark_lk_loss_alpha * lk_loss_sum
+                + self.dspark_confidence_head_alpha * confidence_loss_sum
+            )
         else:
             objective_sum = (
                 self.dspark_kl_loss_alpha * kl_loss_sum
                 + self.dspark_confidence_head_alpha * confidence_loss_sum
             )
+        if self.dspark_tau_loss_alpha > 0:
+            tau_num, tau_den = tau_loss_terms(torch.stack(tau_accept_rates, dim=-1), eval_mask)
+            metric_sums["tau_loss"] = tau_num.detach()
+            metric_denoms["tau_loss"] = tau_den.detach()
+            global_tau_denominator = tau_den.detach().clone()
         world_size = 1
         if pending is not None:
             with region("denominator_wait", timed=True):
@@ -1244,9 +1340,14 @@ class OnlineDSparkModel(OnlineDFlashModel):
                     torch.distributed.all_reduce(global_denominator)
                 world_size = torch.distributed.get_world_size()
 
+        if self.dspark_tau_loss_alpha > 0 and world_size > 1:
+            torch.distributed.all_reduce(global_tau_denominator)
+
         # FSDP/DDP average gradients across ranks. Compensate so the gradient
         # remains sum(N_r) / sum(D_r), including unequal or empty local masks.
         loss = objective_sum * world_size / global_denominator.clamp_min(1e-6)
+        if self.dspark_tau_loss_alpha > 0:
+            loss = loss + self.dspark_tau_loss_alpha * tau_num * world_size / global_tau_denominator.clamp_min(1.0)
         metric_sums["ce_loss"] = ce_loss_sum.detach()
         metric_denoms["ce_loss"] = ce_loss_den.detach()
         if has_target and needs_target_distribution:
@@ -1254,6 +1355,9 @@ class OnlineDSparkModel(OnlineDFlashModel):
             metric_denoms["l1_loss"] = ce_loss_den.detach()
             metric_sums["kl_loss"] = kl_loss_sum.detach()
             metric_denoms["kl_loss"] = ce_loss_den.detach()
+        if self.dspark_loss_mode == "lk":
+            metric_sums["lk_loss"] = lk_loss_sum.detach()
+            metric_denoms["lk_loss"] = ce_loss_den.detach()
         if use_confidence_loss:
             metric_sums["confidence_loss"] = confidence_loss_sum.detach()
             metric_denoms["confidence_loss"] = ce_loss_den.detach()
@@ -1262,8 +1366,11 @@ class OnlineDSparkModel(OnlineDFlashModel):
         objective_weights = (
             {"ce_loss": self.dspark_ce_loss_alpha, "l1_loss": self.dspark_l1_loss_alpha}
             if self.dspark_loss_mode == "original"
+            else {"lk_loss": self.dspark_lk_loss_alpha}
+            if self.dspark_loss_mode == "lk"
             else {"kl_loss": self.dspark_kl_loss_alpha}
         )
+        objective_weights["tau_loss"] = self.dspark_tau_loss_alpha
         objective_weights["confidence_loss"] = self.dspark_confidence_head_alpha
         return loss, {
             "sums": metric_sums,
@@ -1288,7 +1395,10 @@ class OnlineDSparkModel(OnlineDFlashModel):
             )
         bsz = input_ids.shape[0]
         layout = labels = pending = head_rows = None
-        pack_backbone = self.training and (self.pack_mlp or self.pack_attention)
+        pack_backbone = (
+            self.training and self.query_block_size == self.block_size
+            and (self.pack_mlp or self.pack_attention)
+        )
         overlap = (
             self.training and self.async_denominator
             and torch.distributed.is_available() and torch.distributed.is_initialized()
@@ -1348,6 +1458,15 @@ class OnlineDSparkModel(OnlineDFlashModel):
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]],
             dim=-1,
         )
+        # Hash before packing so each anchor sees only its own sample's history.
+        head_kwargs = {}
+        if getattr(self.draft_model, "requires_engram_history", False):
+            with region("engram_buckets"):
+                buckets = self.draft_model.markov_head.memory.bucket_ids(input_ids)
+                offsets = torch.arange(self.block_size, device=input_ids.device)
+                positions = (anchor_positions[..., None] + offsets).clamp_max(input_ids.size(1) - 1)
+                batch = torch.arange(bsz, device=input_ids.device)[:, None, None]
+                head_kwargs["engram_bucket_ids"] = buckets[batch, positions]
         anchor_slots = bsz * num_blocks
         packed_output = layout is not None and self.pack_valid_blocks
         if packed_output:
@@ -1371,6 +1490,8 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 if not packed_output:
                     output_hidden_4d = pack(output_hidden_4d)
                 prev_token_ids = pack(prev_token_ids)
+                if "engram_bucket_ids" in head_kwargs:
+                    head_kwargs["engram_bucket_ids"] = pack(head_kwargs["engram_bucket_ids"])
                 target_ids = pack(target_ids)
                 eval_mask = pack(eval_mask)
                 if target_last_hidden_states is not None:
@@ -1392,6 +1513,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 base_logits,
                 prev_token_ids=prev_token_ids,
                 hidden_states=output_hidden_4d,
+                **head_kwargs,
                 **({"fuse_markov_add": True} if self.training and self.fuse_markov_add else {}),
             )
         confidence_pred = None

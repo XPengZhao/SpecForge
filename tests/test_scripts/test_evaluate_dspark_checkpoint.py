@@ -17,10 +17,10 @@ def make_config():
         {
             "model": {
                 "target_model_path": "target",
-                "draft_model_config": "draft.json",
+                "draft_model_config": "configs/qwen3-8b-dspark-markov-engram-10x-table.json",
             },
             "data": {"hidden_states_path": "/unavailable-training-cache"},
-            "training": {"strategy": "dspark", "dspark_draft_memory": True},
+            "training": {"strategy": "dspark", "dspark_engram_table_5x_lr": True},
         }
     )
 
@@ -48,7 +48,8 @@ def test_eval_config_uses_only_eval_cache_and_checkpoint_weights():
     assert result.training.resume_from is None
     assert result.training.resume_learning_rate is None
     assert not result.training.resume_reset_data_position
-    assert result.training.dspark_draft_memory
+    assert result.model.draft_model_config == cfg.model.draft_model_config
+    assert result.training.dspark_engram_table_5x_lr
     assert result.training.save_interval == 0
     assert result.tracking.report_to == "none"
 

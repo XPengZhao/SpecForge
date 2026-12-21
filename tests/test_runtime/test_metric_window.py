@@ -62,6 +62,7 @@ class DistributedLossModel(torch.nn.Module):
         self.objective.dspark_loss_mode = 'original'
         self.objective.dspark_ce_loss_alpha = 1.
         self.objective.dspark_l1_loss_alpha = 0.
+        self.objective.dspark_tau_loss_alpha = 0.
         self.objective.dspark_confidence_head_alpha = 0.
         self.objective.recompute_loss = False
 

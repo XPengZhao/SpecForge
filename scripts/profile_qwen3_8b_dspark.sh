@@ -11,13 +11,18 @@ attn=${PACK_ATTENTION:-true}
 markov=${FUSE_MARKOV_ADD:-true}
 context=${PACK_CONTEXT:-true}
 async_den=${ASYNC_DENOMINATOR:-true}
+case "${ENGRAM:-false}" in
+  true) variant=dspark-markov-engram; table_lr=${ENGRAM_TABLE_5X_LR:-true} ;;
+  false) variant=dspark; table_lr=false ;;
+  *) echo "ENGRAM must be true or false" >&2; exit 2 ;;
+esac
 case "$teachers" in
   2) devices='["2","3","4","5","6","7"]' ;;
   1) devices='["1","2","3","4","5","6","7"]' ;;
   *) echo "TEACHERS must be 1 or 2" >&2; exit 2 ;;
 esac
 dp=$((8 - teachers))
-run="dspark-t${teachers}-dp${dp}-pack${pack}-fused${fused}-mlp${mlp}-attn${attn}-markov${markov}-ctx${context}-async${async_den}-$(date +%Y%m%d-%H%M%S)-$$"
+run="${variant}-t${teachers}-dp${dp}-pack${pack}-fused${fused}-mlp${mlp}-attn${attn}-markov${markov}-ctx${context}-async${async_den}-$(date +%Y%m%d-%H%M%S)-$$"
 out="$HOME/outputs/qwen3-8b/ob-belle-rollout10-profile/$run"
 logs="$HOME/logs/qwen3-8b/ob-belle-rollout10-profile"
 mkdir -p "$logs" "$out"
@@ -63,7 +68,7 @@ export SPEC_CAPTURE_BATCH_LAST_HIDDEN=1
 export SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP=0
 export OMP_NUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
-specforge train -c examples/configs/qwen3-8b-dspark-1server-dp7-disaggregated.yaml \
+specforge train -c "examples/configs/qwen3-8b-${variant}-1server-dp7-disaggregated.yaml" \
   model.target_model_path="${MODEL:-/data1/models/Qwen3-8B}" \
   model.sglang_max_prefill_tokens=16384 model.sglang_max_running_requests=512 \
   data.train_data_path="$data" data.max_prompts=0 \
@@ -77,6 +82,7 @@ specforge train -c examples/configs/qwen3-8b-dspark-1server-dp7-disaggregated.ya
   training.dspark_fused_ce_l1="$fused" \
   training.dspark_pack_mlp="$mlp" training.dspark_pack_attention="$attn" \
   training.dspark_pack_context="$context" training.dspark_fuse_markov_add="$markov" \
+  training.dspark_engram_table_5x_lr="$table_lr" \
   training.dspark_async_denominator="$async_den" \
   training.total_steps=46624 training.max_steps=16 training.log_interval=2 \
   training.save_interval=0 training.temp_save_interval=0 \

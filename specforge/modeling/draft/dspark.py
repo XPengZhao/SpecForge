@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from .dflash import DFlashDraftModel
+from .markov_engram import EngramMemory, EngramValueProjection, EngramVectorGateProjection
 from .registry import register_draft
 
 
@@ -115,6 +116,44 @@ class VanillaMarkovHead(nn.Module):
             sampled_tokens.append(next_token_ids)
             prev_token_ids = next_token_ids
         return torch.stack(sampled_tokens, dim=1), torch.cat(corrected_logits, dim=1)
+
+
+class EngramMarkovHead(VanillaMarkovHead):
+    def __init__(self, config, options, rank, initialize_memory=None):
+        super().__init__(vocab_size=config.vocab_size, markov_rank=rank)
+        self.markov_head_type = "engram"
+        # Shared weights and the subsequent training RNG stream must start
+        # exactly as in vanilla. Training constructs the draft on CPU.
+        device = self.markov_w1.weight.device
+        devices = [] if device.type in ("cpu", "meta") else [device]
+        with torch.random.fork_rng(
+            devices=devices, device_type=device.type if devices else "cuda"
+        ):
+            seed = torch.initial_seed() ^ 0x454E4752414D
+            torch.random.default_generator.manual_seed(seed)
+            if devices:
+                with torch.get_device_module(device).device(device):
+                    torch.get_device_module(device).manual_seed(seed)
+            self.memory = EngramMemory(
+                options, config.hidden_size, rank, config.rms_norm_eps
+            )
+            if initialize_memory is not None:
+                # HF post_init will skip this already-initialized subtree.
+                self.memory.apply(initialize_memory)
+
+    def corrected_latent(self, token_ids, hidden_states, bucket_ids):
+        if bucket_ids is None:
+            raise ValueError("Engram requires causal bucket IDs for each prediction")
+        correction = self.memory(bucket_ids, hidden_states)
+        return self.get_prev_embeddings(token_ids) + correction
+
+    def compute_step_bias(self, token_ids, hidden_states, *, bucket_ids=None):
+        return self.project_bias(self.corrected_latent(token_ids, hidden_states, bucket_ids))
+
+    def apply_block_logits(self, base_logits, *, token_ids, hidden_states, bucket_ids):
+        return base_logits + self.compute_step_bias(
+            token_ids, hidden_states, bucket_ids=bucket_ids
+        )
 
 
 class GatedMarkovHead(VanillaMarkovHead):
@@ -251,18 +290,26 @@ class RNNMarkovHead(VanillaMarkovHead):
         return torch.stack(sampled_tokens, dim=1), torch.cat(corrected_logits, dim=1)
 
 
-def build_markov_head(config, dspark_config: dict) -> Optional[nn.Module]:
+def build_markov_head(
+    config, dspark_config: dict, *, initialize_memory=None
+) -> Optional[nn.Module]:
     markov_rank = int(dspark_config.get("markov_rank", 0) or 0)
     if markov_rank < 0:
         raise ValueError(f"markov_rank must be >= 0, got {markov_rank}")
+    markov_head_type = str(dspark_config.get("markov_head_type", "vanilla")).lower()
     if markov_rank == 0:
+        if markov_head_type == "engram":
+            raise ValueError("Engram requires markov_rank > 0")
         return None
 
-    markov_head_type = str(dspark_config.get("markov_head_type", "vanilla")).lower()
     if markov_head_type == "vanilla":
         return VanillaMarkovHead(
             vocab_size=config.vocab_size,
             markov_rank=markov_rank,
+        )
+    if markov_head_type == "engram":
+        return EngramMarkovHead(
+            config, dspark_config["engram"], markov_rank, initialize_memory
         )
     if markov_head_type == "gated":
         return GatedMarkovHead(
@@ -297,8 +344,26 @@ class DSparkDraftModel(DFlashDraftModel):
             )
         super().__init__(config)
 
+    def _init_weights(self, module):
+        if isinstance(module, EngramVectorGateProjection):
+            nn.init.zeros_(module.weight)
+            nn.init.zeros_(module.bias)
+            return
+        super()._init_weights(module)
+        if isinstance(module, EngramValueProjection):
+            nn.init.zeros_(module.weight)
+
     def _init_draft_head(self, config, dflash_config: dict) -> None:
-        self.markov_head = build_markov_head(config, dflash_config)
+        self.sample_from_anchor = getattr(config, "sample_from_anchor", True)
+        if not isinstance(self.sample_from_anchor, bool):
+            raise ValueError("sample_from_anchor must be a boolean")
+        self.pos0_no_markov = dflash_config.get("pos0_no_markov", False)
+        if not isinstance(self.pos0_no_markov, bool):
+            raise ValueError("pos0_no_markov must be a boolean")
+        self.markov_head = build_markov_head(
+            config, dflash_config, initialize_memory=self._initialize_weights
+        )
+        self.requires_engram_history = isinstance(self.markov_head, EngramMarkovHead)
         confidence_alpha = float(dflash_config.get("confidence_head_alpha", 0.0) or 0.0)
         self.enable_confidence_head = bool(
             dflash_config.get("enable_confidence_head", confidence_alpha > 0.0)
@@ -326,33 +391,54 @@ class DSparkDraftModel(DFlashDraftModel):
         prev_token_embeddings: Optional[torch.Tensor] = None,
         hidden_states: torch.Tensor,
         fuse_markov_add: bool = False,
+        engram_bucket_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         del prev_token_embeddings
         if self.markov_head is None:
             return base_logits
         if prev_token_ids is None:
             raise ValueError("DSparkDraftModel requires prev_token_ids")
-        # Gated and recurrent subclasses also use hidden states. Only the
-        # vanilla embedding projection is exactly a matrix multiply plus add.
+        # Fuse only the final projection. Engram must correct the latent first.
         if (
             fuse_markov_add
             and self.training
-            and type(self.markov_head) is VanillaMarkovHead
+            and not self.pos0_no_markov
+            and type(self.markov_head) in (VanillaMarkovHead, EngramMarkovHead)
             and base_logits.is_contiguous()
             and not torch.is_autocast_enabled(base_logits.device.type)
             and base_logits.dtype == self.markov_head.markov_w2.weight.dtype
         ):
-            latent = self.markov_head.get_prev_embeddings(prev_token_ids)
+            if self.requires_engram_history:
+                latent = self.markov_head.corrected_latent(
+                    prev_token_ids, hidden_states, engram_bucket_ids
+                )
+            else:
+                latent = self.markov_head.get_prev_embeddings(prev_token_ids)
             return torch.addmm(
                 base_logits.view(-1, base_logits.size(-1)),
                 latent.reshape(-1, latent.size(-1)),
                 self.markov_head.markov_w2.weight.t(),
             ).view_as(base_logits)
-        return self.markov_head.apply_block_logits(
+        draft_logits = self.markov_head.apply_block_logits(
             base_logits,
             token_ids=prev_token_ids,
             hidden_states=hidden_states,
+            **({"bucket_ids": engram_bucket_ids} if self.requires_engram_history else {}),
         )
+        if self.pos0_no_markov and draft_logits.shape[-2] > 0:
+            # Ablation: the first predicted position of each block keeps the
+            # backbone's logits; only later positions receive the Markov bias
+            # (the head still computes position 0, its contribution is simply
+            # overwritten here).
+            draft_logits[..., 0, :] = base_logits[..., 0, :]
+        return draft_logits
+
+    def _sample_draft_tokens(self, target, draft_hidden, block_output_ids):
+        if self.requires_engram_history:
+            raise NotImplementedError(
+                "Engram generation requires pre-anchor token history"
+            )
+        return super()._sample_draft_tokens(target, draft_hidden, block_output_ids)
 
     def predict_confidence(
         self,

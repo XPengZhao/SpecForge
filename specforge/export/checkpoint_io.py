@@ -86,8 +86,33 @@ def materialize_draft(
     supplied to restore them.
     """
     from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
+    from specforge.modeling.draft.markov_engram import engram_weight_layout
 
     draft_config = AutoDraftModelConfig.from_file(draft_config_path)
+    options = getattr(draft_config, "dflash_config", None) or {}
+    engram = None
+    if str(options.get("markov_head_type")).lower() == "engram":
+        engram = options["engram"]
+    if "DSparkDraftModel" in (getattr(draft_config, "architectures", None) or ()):
+        if state.get("dspark_sample_from_anchor", True) != getattr(
+            draft_config, "sample_from_anchor", True
+        ):
+            raise ValueError(
+                "Draft config sample_from_anchor differs from the training checkpoint"
+            )
+        if state.get("dspark_pos0_no_markov", False) != bool(
+            (getattr(draft_config, "dflash_config", None) or {}).get(
+                "pos0_no_markov", False
+            )
+        ):
+            raise ValueError(
+                "Draft config pos0_no_markov differs from the training checkpoint"
+            )
+    checkpoint_layout = engram_weight_layout(state.get("dspark_engram"))
+    if checkpoint_layout != engram_weight_layout(engram):
+        raise ValueError(
+            "Engram checkpoint and export config disagree on hash or table layout"
+        )
     model = AutoDraftModel.from_config(draft_config, torch_dtype=torch.bfloat16)
     missing, unexpected = model.load_state_dict(state["draft_state_dict"], strict=False)
     if unexpected:
