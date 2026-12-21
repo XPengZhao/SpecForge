@@ -481,6 +481,7 @@ def build_dspark_model(
             fused_ce_l1=cfg.training.dspark_fused_ce_l1,
             pack_mlp=cfg.training.dspark_pack_mlp,
             pack_attention=cfg.training.dspark_pack_attention,
+            pack_context=cfg.training.dspark_pack_context,
             fuse_markov_add=cfg.training.dspark_fuse_markov_add,
         ),
         target_config=_target_config,

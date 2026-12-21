@@ -45,7 +45,8 @@ def run(model, ids, mask, context, teacher):
 
 @pytest.mark.parametrize("mlp,attn,markov", list(product([False, True], repeat=3)))
 @pytest.mark.parametrize("pack_head", [False, True])
-def test_packed_projections_and_gradients(mlp, attn, markov, pack_head):
+@pytest.mark.parametrize("pack_context", [False, True])
+def test_packed_projections_and_gradients(mlp, attn, markov, pack_head, pack_context):
     torch.manual_seed(11)
     m = make_model(pack_valid_blocks=pack_head, fused_ce_l1=True)
     ids = torch.randint(31, (2, 9))
@@ -56,6 +57,7 @@ def test_packed_projections_and_gradients(mlp, attn, markov, pack_head):
     mask = torch.tensor([[0, 1, 1, 1, 0, 0, 0, 0, 0], [0, 0, 1, 1, 0, 0, 1, 1, 1]])
     reference = run(m, ids, mask, context, teacher)
     m.pack_mlp, m.pack_attention, m.fuse_markov_add = mlp, attn, markov
+    m.pack_context = pack_context
     counts = {}
 
     def record(name):
@@ -64,6 +66,7 @@ def test_packed_projections_and_gradients(mlp, attn, markov, pack_head):
             counts.setdefault(name, []).append(x.numel() // x.size(-1))
         return hook
 
+    m.draft_model.fc.register_forward_pre_hook(record("fc"))
     for layer in m.draft_model.layers:
         layer.mlp.register_forward_pre_hook(record("mlp"))
         for key in ("q_proj", "k_proj", "v_proj", "o_proj"):
@@ -75,7 +78,10 @@ def test_packed_projections_and_gradients(mlp, attn, markov, pack_head):
     assert counts["mlp"] == [20 if mlp else 40] * 2
     draft_rows = 20 if attn else 40
     assert counts["q_proj"] == counts["o_proj"] == [draft_rows] * 2
-    assert counts["k_proj"] == counts["v_proj"] == [18, draft_rows] * 2
+    # Last active anchors are 2 and 7. Retain [0, 2) and [0, 7).
+    prefix_rows = 9 if pack_context else 18
+    assert counts["fc"] == [prefix_rows]
+    assert counts["k_proj"] == counts["v_proj"] == [prefix_rows, draft_rows] * 2
     torch.testing.assert_close(actual, reference, atol=3e-6, rtol=3e-5)
 
 
@@ -92,7 +98,7 @@ def test_mask_edge_cases(backend, mask_case):
         mask[0] = 0
     args = ids, mask, torch.randn(2, 9, 32), torch.randn(2, 9, 16)
     expected = run(m, *args)
-    m.pack_mlp = m.pack_attention = m.fuse_markov_add = True
+    m.pack_mlp = m.pack_attention = m.fuse_markov_add = m.pack_context = True
     actual = run(m, *args)
     torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
     assert all(torch.isfinite(g).all() for g in actual[1])
@@ -130,9 +136,39 @@ def test_bfloat16_packing(device, backend):
         torch.randn(2, 9, 16, device=device, dtype=torch.bfloat16),
     )
     (loss, _, _), grads = run(m, *args)
-    m.pack_mlp = m.pack_attention = m.fuse_markov_add = True
+    m.pack_mlp = m.pack_attention = m.fuse_markov_add = m.pack_context = True
     (new_loss, _, _), new_grads = run(m, *args)
     torch.testing.assert_close(new_loss, loss, atol=1e-3, rtol=8e-3)
     before = torch.cat([g.flatten().float() for g in grads])
     after = torch.cat([g.flatten().float() for g in new_grads])
     assert (after - before).norm() / before.norm() < 0.02
+
+
+def test_context_layout_keeps_prompt_and_excludes_anchor(tmp_path):
+    from specforge.modeling.draft.dflash import ContextLayout
+    from specforge.training.profiling import ProfilingOptions, StepProfiler
+
+    profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=str(tmp_path))
+    anchors = torch.tensor([[3, 1, 5], [0, 4, 5], [4, 2, 5]])
+    keep = torch.tensor([[True, True, False], [True, False, False], [False, True, False]])
+    with profiler.activate():
+        layout = ContextLayout.from_anchors(anchors, keep, 6)
+        empty = ContextLayout.from_anchors(anchors, torch.zeros_like(keep), 6)
+    x = torch.arange(18).view(3, 6, 1)
+    assert layout.pack(x).flatten().tolist() == [0, 1, 2, 12, 13]
+    assert layout.restore(layout.pack(x)).squeeze(-1).tolist() == [
+        [0, 1, 2, 0, 0, 0], [0] * 6, [12, 13, 0, 0, 0, 0]
+    ]
+    assert empty.rows.numel() == 1
+    summary = profiler.timing_summary(2, 2, 1)
+    assert summary["perf/context_dense"] == 36
+    assert summary["perf/context_projected"] == 6
+    assert "perf/context_dense" not in profiler.timing_summary(3, 1, 1)
+
+
+def test_context_packing_is_training_only():
+    m = make_model(pack_context=True).eval()
+    with patch("specforge.modeling.draft.dflash.ContextLayout.from_anchors",
+               side_effect=AssertionError("unexpected context packing")):
+        m(torch.randint(31, (2, 9)), torch.randn(2, 9, 32),
+          torch.ones(2, 9), torch.randn(2, 9, 16))

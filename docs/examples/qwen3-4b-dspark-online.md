@@ -325,27 +325,32 @@ checks including the CUDA kernels on the training host, use
 ### Qwen3 DSpark backbone and Markov profiling
 
 The following training switches are independent and off by default. The
-Qwen3-8B profile enables all three. Keep the existing head packing and fused
+Qwen3-8B profile enables all four. Keep the existing head packing and fused
 loss settings fixed when comparing them.
 
 | Training override | Profile variable | Work affected |
 | --- | --- | --- |
 | `training.dspark_pack_mlp` | `PACK_MLP` | Run the MLP on retained draft blocks. |
 | `training.dspark_pack_attention` | `PACK_ATTENTION` | Run draft Q/K/V and output projections on retained blocks. |
+| `training.dspark_pack_context` | `PACK_CONTEXT` | Skip unused rows in context projection, normalization and per-layer K/V projection. |
 | `training.dspark_fuse_markov_add` | `FUSE_MARKOV_ADD` | Use `torch.addmm` for the vanilla Markov projection and base logits. |
 
 Packing keeps every position in a retained block because positions within
 the block attend to one another. The residual stream stays packed across
-layers. RoPE and attention use the original grid and mask, and context K/V
-stay dense. With both packing options enabled, compare the saved projection
-work against the cost of restoring the grid and gathering attention outputs.
+layers. Context packing keeps the prefix strictly before each sample's last
+retained anchor, including prompt tokens with zero loss weight. An entirely
+empty rank keeps one masked row for distributed backward. Before RoPE, the
+model restores the original K/V grid and preserves the attention mask.
+The profile reports `context skipped` per rank, the fraction of padded context
+rows omitted from projection across steps 5–16. Compare wall time as well,
+since gathering features and restoring the grid have a cost.
 Gated and recurrent heads keep their original projection path. BF16 rounding
 can differ when changing GEMM shapes or combining projection and addition.
 
 ```bash
-# Previous 2:6 baseline, followed by all three optimizations.
-PACK_MLP=false PACK_ATTENTION=false FUSE_MARKOV_ADD=false bash scripts/profile_qwen3_8b_dspark.sh
-PACK_MLP=true PACK_ATTENTION=true FUSE_MARKOV_ADD=true bash scripts/profile_qwen3_8b_dspark.sh
+# Hold draft packing and Markov settings fixed to isolate context packing.
+PACK_CONTEXT=false bash scripts/profile_qwen3_8b_dspark.sh
+PACK_CONTEXT=true bash scripts/profile_qwen3_8b_dspark.sh
 ```
 
 Run `python -m pytest -q tests/test_modeling/test_draft/test_dspark_packing.py`

@@ -64,6 +64,13 @@ def record_draft_positions(position_count, anchors: int) -> None:
         profiler._anchor_slots += anchors
 
 
+def record_context_rows(projected: int, dense: int) -> None:
+    profiler = _active.get()
+    if profiler is not None and profiler.options.timing:
+        profiler._context_projected += projected
+        profiler._context_dense += dense
+
+
 def _rank():
     import torch.distributed as dist
 
@@ -94,6 +101,7 @@ class StepProfiler:
         self._samples = 0
         self._position_counts = []
         self._anchor_slots = 0
+        self._context_projected = self._context_dense = 0
         self._peak_device: Optional[int] = None
 
     def activate(self):
@@ -189,6 +197,10 @@ class StepProfiler:
                 )
             self._position_counts.clear()
             self._anchor_slots = 0
+        if self._context_dense:
+            values["context_projected"] = self._context_projected
+            values["context_dense"] = self._context_dense
+            self._context_projected = self._context_dense = 0
         self._host_ms.clear()
         self._events.clear()
         self._samples = 0

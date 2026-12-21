@@ -283,6 +283,7 @@ class OnlineDFlashModel(nn.Module):
         anchor_positions: Optional[torch.Tensor] = None,
         block_keep_mask: Optional[torch.Tensor] = None,
         draft_layout=None,
+        pack_context: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -327,12 +328,22 @@ class OnlineDFlashModel(nn.Module):
                     context_window=getattr(self.draft_model, "context_window", None),
                 )
 
+        layout_args = {}
+        if draft_layout is not None:
+            layout_args["draft_layout"] = draft_layout
+        if pack_context:
+            from specforge.modeling.draft.dflash import ContextLayout
+
+            with region("pack_context"):
+                layout_args["context_layout"] = ContextLayout.from_anchors(
+                    anchor_positions, block_keep_mask, seq_len
+                )
         output_hidden = self.draft_model(
             position_ids=full_position_ids,
             noise_embedding=noise_embedding,
             target_hidden=hidden_states,
             attention_mask=dflash_attn_mask,
-            **({"draft_layout": draft_layout} if draft_layout is not None else {}),
+            **layout_args,
         )
         return anchor_positions, block_keep_mask, output_hidden
 
@@ -781,6 +792,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         fused_ce_l1: bool = False,
         pack_mlp: bool = False,
         pack_attention: bool = False,
+        pack_context: bool = False,
         fuse_markov_add: bool = False,
     ):
         super().__init__(
@@ -803,13 +815,14 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.recompute_loss = recompute_loss
         self.pack_valid_blocks = pack_valid_blocks
         self.fused_ce_l1 = fused_ce_l1
-        if pack_mlp or pack_attention or fuse_markov_add:
+        if pack_mlp or pack_attention or pack_context or fuse_markov_add:
             from specforge.modeling.draft.dspark import DSparkDraftModel
 
             if not isinstance(draft_model, DSparkDraftModel):
                 raise ValueError("DSpark backbone packing and Markov addmm require Qwen3 DSpark")
         self.pack_mlp = pack_mlp
         self.pack_attention = pack_attention
+        self.pack_context = pack_context
         self.fuse_markov_add = fuse_markov_add
 
     def _build_anchor_candidate_mask(
@@ -1265,6 +1278,8 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 sampled = dict(
                     anchor_positions=anchors, block_keep_mask=keep, draft_layout=layout
                 )
+            if self.training and self.pack_context:
+                sampled["pack_context"] = True
             anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
                 input_ids=input_ids,
                 hidden_states=hidden_states,

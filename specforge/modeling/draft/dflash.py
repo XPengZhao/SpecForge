@@ -18,7 +18,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 from typing_extensions import Tuple, Unpack
 
-from specforge.training.profiling import region
+from specforge.training.profiling import record_context_rows, region
 
 from .dflash_kernels import DEFAULT_DFLASH_KERNELS, DFlashKernels
 from .registry import register_draft
@@ -41,6 +41,37 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+@dataclass(frozen=True)
+class ContextLayout:
+    """Project only tokens strictly before each sample's last kept anchor."""
+
+    rows: torch.Tensor
+    batch: int
+    length: int
+
+    @classmethod
+    def from_anchors(cls, anchors, keep, length):
+        # Every valid draft query sees context positions < its anchor.
+        # Prompt tokens can be visible even when their loss mask is zero.
+        end = anchors.masked_fill(~keep, 0).amax(dim=1)
+        visible = torch.arange(length, device=anchors.device) < end[:, None]
+        rows = visible.flatten().nonzero().flatten()
+        if not rows.numel():
+            # Keep the projections in the distributed backward graph even
+            # when every query masks the entire context on this rank.
+            rows = rows.new_zeros(1)
+        record_context_rows(rows.numel(), visible.numel())
+        return cls(rows, anchors.size(0), length)
+
+    def pack(self, hidden):
+        return hidden.flatten(0, 1).index_select(0, self.rows)
+
+    def restore(self, projected):
+        dense = projected.new_zeros(self.batch * self.length, projected.size(-1))
+        dense.index_copy_(0, self.rows, projected)
+        return dense.view(self.batch, self.length, -1)
 
 
 @dataclass(frozen=True)
@@ -124,18 +155,22 @@ class Qwen3DFlashAttention(nn.Module):
         past_key_values: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
         draft_layout: Optional[DraftBlockLayout] = None,
+        context_layout: Optional[ContextLayout] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        ctx_len = target_hidden.shape[1]
         q = self.q_proj(hidden_states)
         q = self.q_norm(q.view(*q.shape[:2], -1, self.head_dim))
         k_ctx = self.k_proj(target_hidden)
         k_noise = self.k_proj(hidden_states)
         v_ctx = self.v_proj(target_hidden)
         v_noise = self.v_proj(hidden_states)
+        # Restore both grids before RoPE. Attention keeps its original
+        # positions, mask and draft KV offset, even for mixed prefix lengths.
+        if context_layout is not None:
+            k_ctx = context_layout.restore(k_ctx)
+            v_ctx = context_layout.restore(v_ctx)
+        ctx_len = k_ctx.size(1)
         if draft_layout is not None:
-            # Context never uses the draft mask. Restore only draft Q/K/V
-            # before RoPE so positions, KV offsets and FlexAttention stay intact.
             q = draft_layout.restore(q.flatten(2))
             k_noise = draft_layout.restore(k_noise)
             v_noise = draft_layout.restore(v_noise)
@@ -221,6 +256,7 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
             Tuple[torch.Tensor, torch.Tensor]
         ] = None,  # necessary, but kept here for BC
         draft_layout: Optional[DraftBlockLayout] = None,
+        context_layout: Optional[ContextLayout] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[
         torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]
@@ -233,6 +269,7 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         with region("attention"):
             hidden_states = self.self_attn(
                 draft_layout=None if dense_attention else draft_layout,
+                context_layout=context_layout,
                 hidden_states=hidden_states,
                 target_hidden=target_hidden,
                 attention_mask=attention_mask,
@@ -428,10 +465,13 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         past_key_values: Optional[Cache] = None,
         use_cache: bool = False,
         draft_layout: Optional[DraftBlockLayout] = None,
+        context_layout: Optional[ContextLayout] = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         hidden_states = noise_embedding
         with region("context_projection"):
+            if context_layout is not None:
+                target_hidden = context_layout.pack(target_hidden)
             target_hidden = self.hidden_norm(self.fc(target_hidden))
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         if draft_layout is not None:
@@ -439,6 +479,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         for layer in self.layers:
             hidden_states = layer(
                 draft_layout=draft_layout,
+                context_layout=context_layout,
                 hidden_states=hidden_states,
                 target_hidden=target_hidden,
                 attention_mask=attention_mask,

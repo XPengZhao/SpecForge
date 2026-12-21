@@ -9,13 +9,14 @@ fused=${FUSED_CE_L1:-true}
 mlp=${PACK_MLP:-true}
 attn=${PACK_ATTENTION:-true}
 markov=${FUSE_MARKOV_ADD:-true}
+context=${PACK_CONTEXT:-true}
 case "$teachers" in
   2) devices='["2","3","4","5","6","7"]' ;;
   1) devices='["1","2","3","4","5","6","7"]' ;;
   *) echo "TEACHERS must be 1 or 2" >&2; exit 2 ;;
 esac
 dp=$((8 - teachers))
-run="dspark-t${teachers}-dp${dp}-pack${pack}-fused${fused}-mlp${mlp}-attn${attn}-markov${markov}-$(date +%Y%m%d-%H%M%S)-$$"
+run="dspark-t${teachers}-dp${dp}-pack${pack}-fused${fused}-mlp${mlp}-attn${attn}-markov${markov}-ctx${context}-$(date +%Y%m%d-%H%M%S)-$$"
 out="$HOME/outputs/qwen3-8b/ob-belle-rollout10-profile/$run"
 logs="$HOME/logs/qwen3-8b/ob-belle-rollout10-profile"
 mkdir -p "$logs" "$out"
@@ -74,7 +75,7 @@ specforge train -c examples/configs/qwen3-8b-dspark-1server-dp7-disaggregated.ya
   training.dspark_pack_valid_blocks="$pack" training.recompute_loss=false \
   training.dspark_fused_ce_l1="$fused" \
   training.dspark_pack_mlp="$mlp" training.dspark_pack_attention="$attn" \
-  training.dspark_fuse_markov_add="$markov" \
+  training.dspark_pack_context="$context" training.dspark_fuse_markov_add="$markov" \
   training.total_steps=46624 training.max_steps=16 training.log_interval=2 \
   training.save_interval=0 training.temp_save_interval=0 \
   runtime.producer_lease=512 runtime.in_flight_high_watermark=2016 \
@@ -105,7 +106,10 @@ print(f"Steps 5-16: {seconds/12:.2f} s/step, {rate:.2f} samples/s, "
 for rank, rows in enumerate(ranks):
     def mean(key):
         return sum(r[key] * r["steps"] for r in rows) / 12
+    dense = sum(r.get("context_dense", 0) for r in rows)
+    projected = sum(r.get("context_projected", 0) for r in rows)
+    context = f"context skipped={1-projected/dense:.1%} " if dense else ""
     print(f"rank {rank}: fetch={mean('data_fetch_stream_ms')/mean('step_ms'):.1%} "
-          f"valid anchors={mean('valid_anchor_pct'):.1f}% "
+          f"valid anchors={mean('valid_anchor_pct'):.1f}% {context}"
           f"peak allocated={max(r['peak_allocated_gib'] for r in rows):.1f} GiB")
 PY
