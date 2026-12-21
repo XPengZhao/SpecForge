@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from specforge.training.profiling import region
 from specforge.runtime.contracts import TrainBatch
 
 
@@ -496,12 +497,11 @@ class DSparkTrainStrategy(DraftTrainStrategy):
         self.validate_batch(batch)
         t = batch.tensors
         device = self._device()
-        loss, accuracy, model_metrics = self.dspark_model(
-            input_ids=t["input_ids"].to(device),
-            hidden_states=t["hidden_states"].to(device),
-            loss_mask=t["loss_mask"].to(device),
-            target_last_hidden_states=t["target_last_hidden_states"].to(device),
-        )
+        with region("to_device"):
+            inputs = {key: t[key].to(device) for key in (
+                "input_ids", "hidden_states", "loss_mask", "target_last_hidden_states"
+            )}
+        loss, accuracy, model_metrics = self.dspark_model(**inputs)
         metrics = dict(model_metrics)
         if not self.dspark_model.training:
             metrics["accuracy"] = accuracy.detach()

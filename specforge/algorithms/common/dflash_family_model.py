@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
+from specforge.training.profiling import region
 from specforge.modeling.draft.dflash import DFlashDraftModel
 from specforge.algorithms.common.dspark_metrics import acceptance_stats
 
@@ -303,24 +304,25 @@ class OnlineDFlashModel(nn.Module):
         draft_position_ids = self._create_position_ids(anchor_positions)
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
 
-        if self.attention_backend == "flex_attention":
-            dflash_attn_mask = create_dflash_block_mask(
-                anchor_positions=anchor_positions,
-                block_keep_mask=block_keep_mask,
-                S=seq_len,
-                block_size=self.block_size,
-                device=device,
-                context_window=getattr(self.draft_model, "context_window", None),
-            )
-        else:
-            dflash_attn_mask = create_dflash_sdpa_mask(
-                anchor_positions=anchor_positions,
-                block_keep_mask=block_keep_mask,
-                S=seq_len,
-                block_size=self.block_size,
-                device=device,
-                context_window=getattr(self.draft_model, "context_window", None),
-            )
+        with region("attention_mask"):
+            if self.attention_backend == "flex_attention":
+                dflash_attn_mask = create_dflash_block_mask(
+                    anchor_positions=anchor_positions,
+                    block_keep_mask=block_keep_mask,
+                    S=seq_len,
+                    block_size=self.block_size,
+                    device=device,
+                    context_window=getattr(self.draft_model, "context_window", None),
+                )
+            else:
+                dflash_attn_mask = create_dflash_sdpa_mask(
+                    anchor_positions=anchor_positions,
+                    block_keep_mask=block_keep_mask,
+                    S=seq_len,
+                    block_size=self.block_size,
+                    device=device,
+                    context_window=getattr(self.draft_model, "context_window", None),
+                )
 
         output_hidden = self.draft_model(
             position_ids=full_position_ids,
@@ -930,7 +932,8 @@ class OnlineDSparkModel(OnlineDFlashModel):
         # Bound temporary FP32 logits independently of sequence/anchor count.
         probs = None
         for start in range(0, hidden.size(0), 1024):
-            chunk = self.lm_head(hidden[start:start + 1024]).float().softmax(dim=-1)
+            with region("target_lm_head_softmax"):
+                chunk = self.lm_head(hidden[start:start + 1024]).float().softmax(dim=-1)
             if probs is None:
                 probs = chunk.new_empty((hidden.size(0), chunk.size(-1)))
             probs[start:start + chunk.size(0)].copy_(chunk)
@@ -1191,13 +1194,15 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 "flex_attention is not available on this device; use sdpa/eager."
             )
         bsz = input_ids.shape[0]
-        anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
-            input_ids=input_ids,
-            hidden_states=hidden_states,
-            loss_mask=loss_mask,
-        )
+        with region("draft_blocks"):
+            anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
+                input_ids=input_ids,
+                hidden_states=hidden_states,
+                loss_mask=loss_mask,
+            )
 
-        logits = self.lm_head(output_hidden)
+        with region("lm_head"):
+            logits = self.lm_head(output_hidden)
         num_blocks = anchor_positions.size(1)
         output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
         (
@@ -1216,36 +1221,41 @@ class OnlineDSparkModel(OnlineDFlashModel):
             dim=-1,
         )
         base_logits = logits.reshape(bsz, num_blocks, self.block_size, -1)
-        draft_logits = self.draft_model.apply_logits_head(
-            base_logits,
-            prev_token_ids=prev_token_ids,
-            hidden_states=output_hidden_4d,
-        )
+        with region("markov"):
+            draft_logits = self.draft_model.apply_logits_head(
+                base_logits,
+                prev_token_ids=prev_token_ids,
+                hidden_states=output_hidden_4d,
+            )
         confidence_pred = None
         if self.dspark_confidence_head_alpha > 0:
-            confidence_pred = self.draft_model.predict_confidence(
-                output_hidden_4d,
-                prev_token_ids=prev_token_ids,
+            with region("confidence"):
+                confidence_pred = self.draft_model.predict_confidence(
+                    output_hidden_4d,
+                    prev_token_ids=prev_token_ids,
+                )
+        with region("loss", timed=True):
+            return self._loss_and_metrics(
+                draft_logits, target_ids, eval_mask, safe_label_indices,
+                target_last_hidden_states, confidence_pred,
             )
-        return self._loss_and_metrics(
-            draft_logits, target_ids, eval_mask, safe_label_indices,
-            target_last_hidden_states, confidence_pred,
-        )
 
     def _loss_and_metrics(
         self, draft_logits, target_ids, eval_mask, safe_label_indices,
         target_last_hidden_states, confidence_pred=None,
     ):
-        unique_target_probs = self._unique_target_probs(
-            target_last_hidden_states, safe_label_indices,
-        )
-        loss, stats = self._compute_dspark_loss(
-            draft_logits=draft_logits,
-            target_ids=target_ids,
-            eval_mask=eval_mask,
-            confidence_pred=confidence_pred,
-            unique_target_probs=unique_target_probs,
-        )
+        with region("target_probs"):
+            unique_target_probs = self._unique_target_probs(
+                target_last_hidden_states, safe_label_indices,
+            )
+        with region("objective"):
+            loss, stats = self._compute_dspark_loss(
+                draft_logits=draft_logits,
+                target_ids=target_ids,
+                eval_mask=eval_mask,
+                confidence_pred=confidence_pred,
+                unique_target_probs=unique_target_probs,
+            )
         flat_logits = draft_logits.reshape(-1, draft_logits.size(-1))
         flat_targets = target_ids.reshape(-1)
         binary_eval_mask = eval_mask.reshape(-1)

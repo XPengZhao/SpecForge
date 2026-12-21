@@ -1,11 +1,13 @@
 # coding=utf-8
 """Typed profiler-window lifecycle for the unified trainer."""
 
+import json
 import tempfile
+from pathlib import Path
 import unittest
 from unittest import mock
 
-from specforge.training.profiling import ProfilingOptions, StepProfiler
+from specforge.training.profiling import ProfilingOptions, StepProfiler, region
 
 
 class _FakeProfiler:
@@ -25,6 +27,48 @@ class _FakeProfiler:
 
 
 class ProfilingTest(unittest.TestCase):
+    def test_accumulated_times_and_deferred_cuda_events(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            profiler = StepProfiler(ProfilingOptions(timing=True), output_dir=output_dir)
+            events = [mock.Mock() for _ in range(6)]
+            for event, ms in zip(events[::2], (5, 9, 3)):
+                event.elapsed_time.return_value = ms
+            with (
+                mock.patch("torch.cuda.is_initialized", return_value=True),
+                mock.patch("torch.cuda.Event", side_effect=events),
+                mock.patch("specforge.training.profiling.time.perf_counter",
+                           side_effect=[0, .01, .02, .025, .03, .04]),
+                profiler.activate(),
+            ):
+                profiler.add_samples(8)
+                with region("data_fetch", timed=True):
+                    pass
+                with region("forward_loss", timed=True):
+                    with region("loss", timed=True):
+                        pass
+                for event in events:
+                    event.synchronize.assert_not_called()
+            result = profiler.timing_summary(2, 2, .05)
+            events[3].synchronize.assert_called_once()
+            self.assertEqual(result["perf/forward_stream_ms"], 3)
+            self.assertEqual(result["perf/loss_stream_ms"], 1.5)
+            self.assertEqual(result["perf/fetch_host_pct"], 20)
+            self.assertEqual(result["perf/fetch_stream_pct"], 10)
+            self.assertEqual(result["perf/samples_per_s_per_rank"], 160)
+            self.assertNotIn("perf/forward_stream_ms", profiler.timing_summary(3, 1, .1))
+            path, = Path(output_dir).glob("timing_rank*.jsonl")
+            self.assertEqual([json.loads(row)["step"] for row in path.read_text().splitlines()], [2, 3])
+
+    def test_disabled_does_not_record_or_write(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            profiler = StepProfiler(ProfilingOptions(), output_dir=output_dir)
+            with mock.patch("torch.cuda.Event") as event, profiler.activate():
+                with region("data_fetch", timed=True):
+                    pass
+                event.assert_not_called()
+            self.assertEqual(profiler.timing_summary(1, 1, 1), {})
+            self.assertEqual(list(Path(output_dir).iterdir()), [])
+
     def test_window_starts_before_requested_step_and_exports_after_length(self):
         fake = _FakeProfiler()
         with tempfile.TemporaryDirectory() as output_dir:

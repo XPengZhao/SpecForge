@@ -22,6 +22,7 @@ class _Tracker:
 class DSparkTrackingTest(unittest.TestCase):
     def test_dspark_filter_preserves_internal_and_console_metrics(self):
         metrics = {
+            "perf/data_fetch_host_ms": 12.5,
             "loss": 1.2, "loss_weighted": 1.3, "ce_loss": 0.0,
             "l1_loss": 0.5, "kl_loss": 0.0, "mtp_1_loss": 0.1,
             "accept_rate@0": 0.8, "mtp_1_accuracy": 0.0, "tau_probabilistic": 3.0,
@@ -36,6 +37,7 @@ class DSparkTrackingTest(unittest.TestCase):
         )
         logger(metrics, 10)
         self.assertEqual(tracker.logged[0], ({
+            "train/perf/data_fetch_host_ms": 12.5,
             "train/loss_weighted": 1.3, "train/ce_loss": 0.0,
             "train/l1_loss": 0.5, "train/tau_probabilistic": 3.0,
             "train/confidence_mae": 0.12, "eval/confidence_mae": 0.0,

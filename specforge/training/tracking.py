@@ -88,7 +88,7 @@ def dspark_tensorboard_metrics(
     selected = dict(metrics) if diagnostics else {
         key: value for key, value in metrics.items()
         if (key.startswith("train/") and (
-            key[6:] in train or re.fullmatch(r"mtp_\d+_(loss|accuracy)|accept_rate@\d+", key[6:])
+            key.startswith("train/perf/") or key[6:] in train or re.fullmatch(r"mtp_\d+_(loss|accuracy)|accept_rate@\d+", key[6:])
         ))
         or (key.startswith("eval/") and (
             key[5:] in evaluation

@@ -324,6 +324,33 @@ class TestTrainerController(unittest.TestCase):
 
         build_progress.assert_not_called()
 
+    def test_timing_and_trace_cover_full_accumulation_window(self):
+        import gzip
+        from pathlib import Path
+        from specforge.training.profiling import ProfilingOptions
+
+        strategy = FakeStrategy()
+        core = TrainerCore(strategy, FakeBackend(strategy.model), accumulation_steps=2)
+        logs = []
+        with tempfile.TemporaryDirectory() as directory:
+            ctrl = TrainerController(
+                core, run_id="timed", output_dir=directory, max_steps=3,
+                log_interval=3, logger=lambda values, step: logs.append(values),
+                ack_fn=lambda ids, step: None,
+                profiling_options=ProfilingOptions(timing=True, enabled=True, start_step=1, num_steps=1),
+            )
+            ctrl.fit([_batch() for _ in range(6)])
+            self.assertEqual([log["perf/trace_active"] for log in logs], [0, 1])
+            for key in ("data_fetch", "forward_loss", "backward", "optimizer", "ack"):
+                self.assertGreater(logs[-1][f"perf/{key}_host_ms"], 0)
+            trace, = Path(directory).glob("*.trace.json.gz")
+            with gzip.open(trace) as stream:
+                events = [event["name"] for event in json.load(stream)["traceEvents"]]
+            for key in ("data_fetch", "forward_loss", "backward"):
+                self.assertEqual(events.count("dspark/" + key), 2)
+            for key in ("optimizer", "ack"):
+                self.assertEqual(events.count("dspark/" + key), 1)
+
     def test_fit_and_checkpoint(self):
         strat = FakeStrategy()
         backend = FakeBackend(strat.model)

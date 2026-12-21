@@ -245,6 +245,7 @@ class UnifiedFeatureReachabilityTest(unittest.TestCase):
                         "dataloader_num_workers": 2,
                     },
                     "profiling": {
+                        "timing": True,
                         "enabled": True,
                         "start_step": 3,
                         "num_steps": 2,
@@ -261,6 +262,7 @@ class UnifiedFeatureReachabilityTest(unittest.TestCase):
         )
         options = _profiling_options(explicit.config)
         self.assertTrue(options.enabled)
+        self.assertTrue(options.timing)
         self.assertEqual((options.start_step, options.num_steps), (3, 2))
         self.assertTrue(options.record_shapes)
 

@@ -10,9 +10,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -27,12 +31,37 @@ class ProfilingOptions:
     start_step: int = 30
     num_steps: int = 4
     record_shapes: bool = False
+    timing: bool = False
 
     def __post_init__(self) -> None:
         if self.start_step < 0:
             raise ValueError("profiling start_step must be >= 0")
         if self.num_steps < 1:
             raise ValueError("profiling num_steps must be >= 1")
+
+
+# Only the active training microbatch contributes. Evaluation and other threads
+# must not contribute to a training window, even if they share the same model.
+_active = ContextVar("training_profiler", default=None)
+_noop = nullcontext()
+
+
+def region(name: str, *, timed: bool = False):
+    """Trace a named range. Only coarse phases also allocate timing events."""
+    profiler = _active.get()
+    if profiler is None:
+        return _noop
+    if timed and profiler.options.timing:
+        return profiler.measure(name)
+    return profiler.trace(name)
+
+
+def _rank():
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
+    return int(os.environ.get("RANK", "0"))
 
 
 class StepProfiler:
@@ -51,6 +80,93 @@ class StepProfiler:
         self._done = False
         self._trace_path = trace_path
         self.output_path: Optional[str] = None
+
+        self._host_ms = defaultdict(float)
+        self._events = []
+        self._samples = 0
+
+    def activate(self):
+        if not self.options.timing and self._profiler is None:
+            return _noop
+        return self._activate()
+
+    @contextmanager
+    def _activate(self):
+        token = _active.set(self)
+        try:
+            yield
+        finally:
+            _active.reset(token)
+
+    def trace(self, name):
+        if self._profiler is None:
+            return _noop
+        from torch.profiler import record_function
+
+        return record_function("dspark/" + name)
+
+    @contextmanager
+    def measure(self, name):
+        import torch
+
+        with self.trace(name):
+            if torch.cuda.is_initialized():
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+            else:
+                start = None
+            before = time.perf_counter()
+            yield
+            self._host_ms[name] += (time.perf_counter() - before) * 1000
+            if start is not None:
+                end.record()
+                self._events.append((name, start, end))
+
+    def add_samples(self, count):
+        if self.options.timing:
+            self._samples += count
+
+    def timing_summary(self, step, steps, seconds):
+        """Drain one log interval, normalizing accumulated phases per update."""
+        if not self.options.timing or not steps or seconds <= 0:
+            return {}
+        values = {
+            "step_ms": seconds * 1000 / steps,
+            "samples_per_s_per_rank": self._samples / seconds,
+            "fetch_host_pct": 100 * self._host_ms["data_fetch"] / (seconds * 1000),
+            "trace_active": int(
+                self.options.enabled and step > self.options.start_step
+                and step - steps < self.options.start_step + self.options.num_steps
+            ),
+        }
+        for name, ms in self._host_ms.items():
+            values[name + "_host_ms"] = ms / steps
+        if self._events:
+            # Read events only at log boundaries. No per-microbatch barrier.
+            self._events[-1][2].synchronize()
+            stream_ms = defaultdict(float)
+            for name, start, end in self._events:
+                stream_ms[name] += start.elapsed_time(end)
+            for name, ms in stream_ms.items():
+                values[name + "_stream_ms"] = ms / steps
+            values["fetch_stream_pct"] = 100 * stream_ms["data_fetch"] / (seconds * 1000)
+        for clock in ("host", "stream"):
+            # DSpark's loss range nests inside the strategy's forward_loss.
+            if f"loss_{clock}_ms" in values and f"forward_loss_{clock}_ms" in values:
+                values[f"forward_{clock}_ms"] = (
+                    values.pop(f"forward_loss_{clock}_ms") - values[f"loss_{clock}_ms"]
+                )
+        self._host_ms.clear()
+        self._events.clear()
+        self._samples = 0
+        # Keep skew visible without adding a collective to the training loop.
+        os.makedirs(self.output_dir, exist_ok=True)
+        rank = _rank()
+        path = os.path.join(self.output_dir, f"timing_rank{rank}.jsonl")
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(dict(step=step, steps=steps, **values)) + "\n")
+        return {"perf/" + key: round(value, 3) for key, value in values.items()}
 
     def before_micro_step(self, completed_steps: int) -> None:
         """Start before the first micro-step of the requested optimizer step."""
@@ -97,16 +213,7 @@ class StepProfiler:
             return
         profiler.stop()
         os.makedirs(self.output_dir, exist_ok=True)
-        rank = 0
-        try:
-            import torch.distributed as dist
-
-            if dist.is_available() and dist.is_initialized():
-                rank = dist.get_rank()
-            else:
-                rank = int(os.environ.get("RANK", "0"))
-        except (ImportError, RuntimeError, ValueError):
-            rank = int(os.environ.get("RANK", "0"))
+        rank = _rank()
         self.output_path = self._trace_path or os.path.join(
             self.output_dir, f"profile_rank{rank}_{time.time_ns()}.trace.json.gz"
         )
@@ -120,4 +227,4 @@ class StepProfiler:
         )
 
 
-__all__ = ["ProfilingOptions", "StepProfiler"]
+__all__ = ["ProfilingOptions", "StepProfiler", "region"]

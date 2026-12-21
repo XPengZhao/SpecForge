@@ -236,3 +236,49 @@ Online capture 会额外请求 target 的最终层 hidden。请用新的运行�
 导出仍使用纯 DFlash JSON，推理模型和参数量不变。完整 resume 会检查 loss 模式
 和系数，不能把旧 CE 训练状态当作相同目标直接续训；若要接着已有权重训练，
 使用 warm start 并开启新实验。
+
+## Profiling online DSpark training (4B and 8B)
+
+Append these overrides to the usual `specforge train` command. Use a fresh run
+and output directory for a short measurement. For a throughput-only run, set
+`profiling.enabled=false` and leave timing enabled.
+
+```bash
+training.max_steps=50 training.log_interval=5 \
+profiling.timing=true profiling.enabled=true \
+profiling.start_step=30 profiling.num_steps=3 profiling.record_shapes=false
+```
+
+Both switches default to false. Timing follows the training log interval.
+The console reports rank 0, TensorBoard uses `train/perf/*`, and each trainer
+appends local values to `timing_rank<RANK>.jsonl` under the run output directory.
+There is no extra distributed reduction. Compare the same windows across ranks.
+
+- `step_ms` is wall time per optimizer update. `samples_per_s_per_rank` counts
+  samples consumed locally. For DP7 with a global batch of 504, the pipeline
+  rate is approximately `504000 / step_ms` samples/s.
+- `data_fetch_host_ms` measures time inside the iterator, including any wait
+  for prefetched features, materialization and collation on the caller thread.
+  `fetch_host_pct` reports its share of wall time. The CUDA event interval
+  `data_fetch_stream_ms` and `fetch_stream_pct` measure elapsed time on the
+  current training stream, including gaps and any copies on that stream.
+  Background workers can overlap the previous microbatch. Neither percentage
+  measures idle GPU time directly.
+- `forward`, `loss`, `backward`, `optimizer`, and optional `ack` have
+  `_host_ms` and, on CUDA, `_stream_ms` suffixes. Times sum microbatches and
+  divide by completed updates. Forward excludes the nested DSpark loss and
+  metrics range. Backward includes any non-overlapped gradient synchronization.
+  CUDA events are read at log boundaries. Host and stream times overlap.
+- Compare steady windows without compilation, checkpoints, evaluation or
+  tracing (`trace_active=1` marks windows overlapping the trace). A high
+  fetch fraction on several ranks together with low producer `in_flight`
+  and little producer backpressure `wait` suggests input starvation. Check
+  feature transport and loader overhead before allocating another teacher.
+
+Open `profile_rank<RANK>_*.trace.json.gz` in Perfetto. Search for `dspark/`
+to locate data fetch, device transfer, attention mask, context projection,
+attention, FFN, LM head, Markov, confidence, target probabilities, loss,
+backward, clipping, Muon, AdamW and acknowledgement ranges. Match CPU ranges
+to CUDA kernels and NCCL activity. With 18 microbatches per update the window
+above captures 54 microbatches per rank, starting after 30 completed updates.
+The trainer trace does not profile the separate SGLang server.

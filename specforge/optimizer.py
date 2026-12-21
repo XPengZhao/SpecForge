@@ -3,6 +3,7 @@ import logging
 import torch
 import torch.distributed as dist
 
+from specforge.training.profiling import region
 from specforge.lr_scheduler import CosineAnnealingWarmupLR
 from specforge.utils import print_on_rank0
 
@@ -153,13 +154,16 @@ class BF16Optimizer:
                 mp.grad = (
                     p.grad.detach().to(torch.float32) if p.grad is not None else None
                 )
-        grad_norm = self._clip_grad_norm()
+        with region("grad_clip"):
+            grad_norm = self._clip_grad_norm()
         self.last_grad_norm = grad_norm.detach()
         if self.muon is not None:
             self.muon.param_groups[0]["lr"] = self.get_learning_rate()
-            self.muon.step()
+            with region("muon"):
+                self.muon.step()
             self.muon.zero_grad()
-        self.optimizer.step()
+        with region("adamw"):
+            self.optimizer.step()
         self.optimizer.zero_grad()
         self.scheduler.step()
         with torch.no_grad():

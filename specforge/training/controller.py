@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import torch
 
+from specforge.training.profiling import region
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import TrainingBackend
 from specforge.training.strategies.base import (
@@ -261,11 +262,16 @@ class TrainerCore:
         # must share the same context for non-boundary gradient accumulation.
         stepped = (self._micro + 1) % self.accumulation_steps == 0
         with self.backend.accumulation_context(is_boundary=stepped):
-            out: StepOutput = self.strategy.forward_loss(batch, ctx)
-            loss = out.loss / self.accumulation_steps
-            self.backend.backward(loss, is_boundary=stepped)
+            with region("forward_loss", timed=True):
+                out: StepOutput = self.strategy.forward_loss(batch, ctx)
+                loss = out.loss / self.accumulation_steps
+            with region("backward", timed=True):
+                self.backend.backward(loss, is_boundary=stepped)
         self._micro += 1
-        grad_norm = self.backend.step() if stepped else None
+        grad_norm = None
+        if stepped:
+            with region("optimizer", timed=True):
+                grad_norm = self.backend.step()
         self.metric_window.update(out.metrics.get("log_window"))
         return self._result(out, grad_norm, stepped)
 
@@ -476,6 +482,7 @@ class TrainerController:
         try:
             return self._fit(data, progress)
         finally:
+            self.close_profiler()
             if progress is not None:
                 progress.close()
 
@@ -520,7 +527,9 @@ class TrainerController:
                 metrics["end_step"] = end_step
                 if self.global_step >= end_step:
                     metrics["eta_sec"] = 0.0
-            self.logger(metrics, self.global_step)
+            metrics.update(self._step_profiler.timing_summary(self.global_step, steps, interval))
+            if self.logger:
+                self.logger(metrics, self.global_step)
             previous_log_time = now
             previous_log_step = self.global_step
 
@@ -538,6 +547,7 @@ class TrainerController:
                 if self.logger:
                     self.logger(eval_metrics, self.global_step)
                 self.last_metrics = {**self.last_metrics, **eval_metrics}
+        timing = self._step_profiler.options.timing
         pending_ack: List[str] = []
         last_training_log_step = None
         for epoch in range(self.epoch, self.num_epochs):
@@ -563,37 +573,41 @@ class TrainerController:
                     stream = it
             _it = iter(stream)
             while True:
-                try:
-                    batch = next(_it)
-                except StopIteration:
-                    break
-                self._epoch_batch += 1
-                self._epoch_samples += len(batch.sample_ids)
-                self.micro_step += 1
-                if self.ack_fn is not None:
-                    pending_ack.extend(batch.sample_ids)
                 self._step_profiler.before_micro_step(self.global_step)
-                result = self.core.train_step(
-                    batch,
-                    ctx=StepContext(
-                        global_step=self.global_step, total_steps=self.total_steps
-                    ),
-                )
+                with self._step_profiler.activate():
+                    try:
+                        with region("data_fetch", timed=True):
+                            batch = next(_it)
+                    except StopIteration:
+                        break
+                    self._step_profiler.add_samples(len(batch.sample_ids))
+                    self._epoch_batch += 1
+                    self._epoch_samples += len(batch.sample_ids)
+                    self.micro_step += 1
+                    if self.ack_fn is not None:
+                        pending_ack.extend(batch.sample_ids)
+                    result = self.core.train_step(
+                        batch,
+                        ctx=StepContext(
+                            global_step=self.global_step, total_steps=self.total_steps
+                        ),
+                    )
                 self.last_metrics = result.metrics
                 # grad accumulated but optimizer has not stepped yet; everything
                 # keyed on optimizer steps fires only at the boundary.
                 if not result.optimizer_stepped:
                     continue
                 self.global_step += 1
-                self._step_profiler.after_optimizer_step(self.global_step)
                 if self.ack_fn is not None:
                     # durable ack transaction at the optimizer-step boundary
-                    self.ack_fn(pending_ack, self.global_step)
+                    with self._step_profiler.activate(), region("ack", timed=True):
+                        self.ack_fn(pending_ack, self.global_step)
                     pending_ack = []
-                if self.logger and (
+                self._step_profiler.after_optimizer_step(self.global_step)
+                if (self.logger or timing) and (
                     self.global_step == 1
                     or self.global_step % max(1, self.log_interval) == 0
-                    or (self.global_step == self.max_steps and self.core.metric_window.count)
+                    or (self.global_step == self.max_steps and (self.core.metric_window.count or timing))
                 ):
                     log_metrics = dict(result.metrics)
                     window_metrics = self.core.metric_window.summary(
@@ -670,7 +684,7 @@ class TrainerController:
                 "micro-batches after the last optimizer step; no partial "
                 "optimizer step or durable acknowledgement was committed"
             )
-        if self.logger and self.core.metric_window.count:
+        if (self.logger or timing) and self.core.metric_window.count:
             # Natural exhaustion can end between log intervals. Emit the
             # completed updates since the last log, just as for a max_steps cap.
             log_metrics = self.core.metric_window.summary()
@@ -682,6 +696,8 @@ class TrainerController:
             if last_training_log_step != self.global_step:
                 log_training(log_metrics)
             self.last_metrics = log_metrics
+        elif timing and self.global_step > previous_log_step:
+            log_training(dict(self.last_metrics))
         return self.global_step
 
     def close_profiler(self) -> None:

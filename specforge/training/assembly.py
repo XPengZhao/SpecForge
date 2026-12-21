@@ -320,6 +320,23 @@ def _logger(metrics, step):
         if key in printable:
             step_label += f"/{int(printable.pop(key))}"
             break
+    # Keep the console concise; the JSONL and tracker retain both clocks.
+    perf = {k.split("perf/", 1)[1]: printable.pop(k) for k in list(printable)
+            if k.startswith(("perf/", "train/perf/"))}
+    if "samples_per_s_per_rank" in perf:
+        clock = "stream" if "fetch_stream_pct" in perf else "host"
+        timing.append(f"step={perf['step_ms']:.1f}ms {perf['samples_per_s_per_rank']:.2f} samples/s/rank")
+        timing.append(f"fetch_host={perf['fetch_host_pct']:.1f}%")
+        if clock == "stream":
+            timing.append(f"fetch_stream={perf['fetch_stream_pct']:.1f}%")
+        stages = ("data_fetch", "forward", "forward_loss", "loss", "backward", "optimizer", "ack")
+        durations = " ".join(
+            f"{stage}={perf[key]:.1f}" for stage in stages
+            if (key := f"{stage}_{clock}_ms") in perf
+        )
+        timing.append(f"{clock} ms/step: {durations}")
+        if perf["trace_active"]:
+            timing.append("trace window")
     suffix = " | " + " | ".join(timing) if timing else ""
     print(f"step {step_label}: {printable}{suffix}", flush=True)
 
@@ -544,6 +561,7 @@ def _profiling_options(cfg: Config):
 
     return ProfilingOptions(
         enabled=cfg.profiling.enabled,
+        timing=cfg.profiling.timing,
         start_step=cfg.profiling.start_step,
         num_steps=cfg.profiling.num_steps,
         record_shapes=cfg.profiling.record_shapes,

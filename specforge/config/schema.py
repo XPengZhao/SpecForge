@@ -173,8 +173,9 @@ class TrackingConfig(StrictConfigModel):
 
 
 class ProfilingConfig(StrictConfigModel):
-    """Per-rank PyTorch trace window in completed optimizer steps."""
+    """Independent interval timings and per-rank PyTorch trace window."""
 
+    timing: bool = False
     enabled: bool = False
     start_step: int = Field(default=30, ge=0)
     num_steps: int = Field(default=4, gt=0)
