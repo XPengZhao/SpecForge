@@ -321,3 +321,33 @@ remains active for evaluation, KL, disabled L1, loss checkpointing, autocast,
 noncontiguous logits and dtypes other than BF16 or FP32. To run numerical
 checks including the CUDA kernels on the training host, use
 `python -m pytest -q tests/test_runtime/test_dspark_fused_loss.py`.
+
+### Qwen3 DSpark backbone and Markov profiling
+
+The following training switches are independent and off by default. The
+Qwen3-8B profile enables all three. Keep the existing head packing and fused
+loss settings fixed when comparing them.
+
+| Training override | Profile variable | Work affected |
+| --- | --- | --- |
+| `training.dspark_pack_mlp` | `PACK_MLP` | Run the MLP on retained draft blocks. |
+| `training.dspark_pack_attention` | `PACK_ATTENTION` | Run draft Q/K/V and output projections on retained blocks. |
+| `training.dspark_fuse_markov_add` | `FUSE_MARKOV_ADD` | Use `torch.addmm` for the vanilla Markov projection and base logits. |
+
+Packing keeps every position in a retained block because positions within
+the block attend to one another. The residual stream stays packed across
+layers. RoPE and attention use the original grid and mask, and context K/V
+stay dense. With both packing options enabled, compare the saved projection
+work against the cost of restoring the grid and gathering attention outputs.
+Gated and recurrent heads keep their original projection path. BF16 rounding
+can differ when changing GEMM shapes or combining projection and addition.
+
+```bash
+# Previous 2:6 baseline, followed by all three optimizations.
+PACK_MLP=false PACK_ATTENTION=false FUSE_MARKOV_ADD=false bash scripts/profile_qwen3_8b_dspark.sh
+PACK_MLP=true PACK_ATTENTION=true FUSE_MARKOV_ADD=true bash scripts/profile_qwen3_8b_dspark.sh
+```
+
+Run `python -m pytest -q tests/test_modeling/test_draft/test_dspark_packing.py`
+to compare losses, metrics, gradients and projection sizes. The BF16
+FlexAttention backward case runs on a CUDA host with BF16 support.

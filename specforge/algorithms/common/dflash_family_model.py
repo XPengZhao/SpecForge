@@ -282,6 +282,7 @@ class OnlineDFlashModel(nn.Module):
         loss_mask: torch.Tensor,
         anchor_positions: Optional[torch.Tensor] = None,
         block_keep_mask: Optional[torch.Tensor] = None,
+        draft_layout=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len = input_ids.shape
         device = input_ids.device
@@ -331,6 +332,7 @@ class OnlineDFlashModel(nn.Module):
             noise_embedding=noise_embedding,
             target_hidden=hidden_states,
             attention_mask=dflash_attn_mask,
+            **({"draft_layout": draft_layout} if draft_layout is not None else {}),
         )
         return anchor_positions, block_keep_mask, output_hidden
 
@@ -777,6 +779,9 @@ class OnlineDSparkModel(OnlineDFlashModel):
         recompute_loss: bool = False,
         pack_valid_blocks: bool = False,
         fused_ce_l1: bool = False,
+        pack_mlp: bool = False,
+        pack_attention: bool = False,
+        fuse_markov_add: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -798,6 +803,14 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.recompute_loss = recompute_loss
         self.pack_valid_blocks = pack_valid_blocks
         self.fused_ce_l1 = fused_ce_l1
+        if pack_mlp or pack_attention or fuse_markov_add:
+            from specforge.modeling.draft.dspark import DSparkDraftModel
+
+            if not isinstance(draft_model, DSparkDraftModel):
+                raise ValueError("DSpark backbone packing and Markov addmm require Qwen3 DSpark")
+        self.pack_mlp = pack_mlp
+        self.pack_attention = pack_attention
+        self.fuse_markov_add = fuse_markov_add
 
     def _build_anchor_candidate_mask(
         self,
@@ -1226,15 +1239,42 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 "flex_attention is not available on this device; use sdpa/eager."
             )
         bsz = input_ids.shape[0]
+        layout = None
+        pack_backbone = self.training and (self.pack_mlp or self.pack_attention)
         with region("draft_blocks"):
+            sampled = {}
+            if pack_backbone:
+                from specforge.modeling.draft.dflash import DraftBlockLayout
+
+                anchors, keep = self._sample_anchor_positions(
+                    input_ids.size(1), loss_mask, input_ids.device
+                )
+                # Every kept DSpark anchor has a supervised first prediction.
+                # Compute the dynamic index once for every layer and the head.
+                rows = keep.flatten().nonzero().flatten()
+                if rows.numel() < keep.numel():
+                    # Keep one masked block on empty ranks for distributed backward.
+                    layout = DraftBlockLayout(
+                        rows=rows if rows.numel() else rows.new_zeros(1),
+                        batch=bsz,
+                        blocks=keep.size(1),
+                        block_size=self.block_size,
+                        pack_mlp=self.pack_mlp,
+                        pack_attention=self.pack_attention,
+                    )
+                sampled = dict(
+                    anchor_positions=anchors, block_keep_mask=keep, draft_layout=layout
+                )
             anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
                 input_ids=input_ids,
                 hidden_states=hidden_states,
                 loss_mask=loss_mask,
+                **sampled,
             )
 
         num_blocks = anchor_positions.size(1)
-        output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
+        if layout is not None and not self.pack_valid_blocks:
+            output_hidden = layout.restore(output_hidden)
         (
             target_ids,
             eval_mask,
@@ -1251,20 +1291,31 @@ class OnlineDSparkModel(OnlineDFlashModel):
             dim=-1,
         )
         anchor_slots = bsz * num_blocks
-        if self.training and self.pack_valid_blocks:
+        packed_output = layout is not None and self.pack_valid_blocks
+        if packed_output:
+            output_hidden_4d = output_hidden.unsqueeze(0)
+        else:
+            output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
+        # When all sampled anchors are valid, skip a second nonzero and
+        # identity gathers. The dense head already has exactly the right rows.
+        if self.training and self.pack_valid_blocks and (not pack_backbone or packed_output):
             # Masks are prefix-closed. Keep entire blocks for Markov history,
             # position weights and cumulative acceptance. Only hidden-size
             # tensors are gathered, never [B, anchors, K, vocab] logits.
             with region("pack_valid_blocks"):
-                rows = eval_mask[..., 0].reshape(-1).nonzero().flatten()
-                if rows.numel() == 0:
-                    # Keep a masked block so all ranks participate in backward.
-                    rows = rows.new_zeros(1)
+                if packed_output:
+                    rows = layout.rows
+                else:
+                    rows = eval_mask[..., 0].reshape(-1).nonzero().flatten()
+                    if rows.numel() == 0:
+                        # Keep a masked block so all ranks participate in backward.
+                        rows = rows.new_zeros(1)
 
                 def pack(tensor):
                     return tensor.flatten(0, 1).index_select(0, rows).unsqueeze(0)
 
-                output_hidden_4d = pack(output_hidden_4d)
+                if not packed_output:
+                    output_hidden_4d = pack(output_hidden_4d)
                 prev_token_ids = pack(prev_token_ids)
                 target_ids = pack(target_ids)
                 eval_mask = pack(eval_mask)
@@ -1287,6 +1338,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 base_logits,
                 prev_token_ids=prev_token_ids,
                 hidden_states=output_hidden_4d,
+                **({"fuse_markov_add": True} if self.training and self.fuse_markov_add else {}),
             )
         confidence_pred = None
         if self.dspark_confidence_head_alpha > 0:

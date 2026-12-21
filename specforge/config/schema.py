@@ -530,6 +530,10 @@ class TrainingConfig(StrictConfigModel):
     dspark_pack_valid_blocks: bool = False
     #: Share FP32 softmax for original DSpark CE/L1 training.
     dspark_fused_ce_l1: bool = False
+    #: Independent Qwen3 DSpark training fast paths.
+    dspark_pack_mlp: bool = False
+    dspark_pack_attention: bool = False
+    dspark_fuse_markov_add: bool = False
     #: Activation checkpointing granularity: ``"stage"`` wraps the whole
     #: DSPark stage (attention + MoE), ``"attention"`` wraps only the
     #: attention module, ``"none"`` disables checkpointing entirely.

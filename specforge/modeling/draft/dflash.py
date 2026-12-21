@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
@@ -40,6 +41,29 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+@dataclass(frozen=True)
+class DraftBlockLayout:
+    """Map whole independent draft blocks to and from the masked attention grid."""
+
+    rows: torch.Tensor
+    batch: int
+    blocks: int
+    block_size: int
+    pack_mlp: bool
+    pack_attention: bool
+
+    def pack(self, dense):
+        blocks = dense.reshape(self.batch * self.blocks, self.block_size, -1)
+        return blocks.index_select(0, self.rows)
+
+    def restore(self, packed):
+        # Each row occurs at most once. Avoid a scatter-add and never place
+        # invalid blocks in the packed residual stream.
+        dense = packed.new_zeros(self.batch * self.blocks, self.block_size, packed.size(-1))
+        dense.index_copy_(0, self.rows, packed)
+        return dense.view(self.batch, self.blocks * self.block_size, -1)
 
 
 class Qwen3DFlashAttention(nn.Module):
@@ -99,17 +123,24 @@ class Qwen3DFlashAttention(nn.Module):
         attention_mask: Optional[torch.Tensor],
         past_key_values: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        draft_layout: Optional[DraftBlockLayout] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        bsz, q_len = hidden_states.shape[:-1]
         ctx_len = target_hidden.shape[1]
         q = self.q_proj(hidden_states)
-        q = q.view(bsz, q_len, -1, self.head_dim)
-        q = self.q_norm(q).transpose(1, 2)
+        q = self.q_norm(q.view(*q.shape[:2], -1, self.head_dim))
         k_ctx = self.k_proj(target_hidden)
         k_noise = self.k_proj(hidden_states)
         v_ctx = self.v_proj(target_hidden)
         v_noise = self.v_proj(hidden_states)
+        if draft_layout is not None:
+            # Context never uses the draft mask. Restore only draft Q/K/V
+            # before RoPE so positions, KV offsets and FlexAttention stay intact.
+            q = draft_layout.restore(q.flatten(2))
+            k_noise = draft_layout.restore(k_noise)
+            v_noise = draft_layout.restore(v_noise)
+        bsz, q_len = q.shape[:2]
+        q = q.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
         k = torch.cat([k_ctx, k_noise], dim=1).view(
             bsz, ctx_len + q_len, -1, self.head_dim
         )
@@ -148,6 +179,8 @@ class Qwen3DFlashAttention(nn.Module):
             # Fully masked rows must be zero, matching SDPA, with finite gradients.
             attn_output = torch.where(eager_valid_rows, attn_output, 0)
         attn_output = attn_output.reshape(bsz, q_len, -1)
+        if draft_layout is not None:
+            attn_output = draft_layout.pack(attn_output)
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 
@@ -187,14 +220,19 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         position_embeddings: Optional[
             Tuple[torch.Tensor, torch.Tensor]
         ] = None,  # necessary, but kept here for BC
+        draft_layout: Optional[DraftBlockLayout] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[
         torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]
     ]:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        dense_attention = draft_layout is not None and not draft_layout.pack_attention
+        if dense_attention:
+            hidden_states = draft_layout.restore(hidden_states)
         with region("attention"):
             hidden_states = self.self_attn(
+                draft_layout=None if dense_attention else draft_layout,
                 hidden_states=hidden_states,
                 target_hidden=target_hidden,
                 attention_mask=attention_mask,
@@ -206,11 +244,18 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )[0]
+        if dense_attention:
+            hidden_states = draft_layout.pack(hidden_states)
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        dense_mlp = draft_layout is not None and not draft_layout.pack_mlp
+        if dense_mlp:
+            hidden_states = draft_layout.restore(hidden_states)
         with region("ffn"):
             hidden_states = self.mlp(hidden_states)
+        if dense_mlp:
+            hidden_states = draft_layout.pack(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
 
@@ -382,14 +427,18 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         target_hidden: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: bool = False,
+        draft_layout: Optional[DraftBlockLayout] = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         hidden_states = noise_embedding
         with region("context_projection"):
             target_hidden = self.hidden_norm(self.fc(target_hidden))
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if draft_layout is not None:
+            hidden_states = draft_layout.pack(hidden_states)
         for layer in self.layers:
             hidden_states = layer(
+                draft_layout=draft_layout,
                 hidden_states=hidden_states,
                 target_hidden=target_hidden,
                 attention_mask=attention_mask,

@@ -325,12 +325,29 @@ class DSparkDraftModel(DFlashDraftModel):
         prev_token_ids: Optional[torch.Tensor] = None,
         prev_token_embeddings: Optional[torch.Tensor] = None,
         hidden_states: torch.Tensor,
+        fuse_markov_add: bool = False,
     ) -> torch.Tensor:
         del prev_token_embeddings
         if self.markov_head is None:
             return base_logits
         if prev_token_ids is None:
             raise ValueError("DSparkDraftModel requires prev_token_ids")
+        # Gated and recurrent subclasses also use hidden states. Only the
+        # vanilla embedding projection is exactly a matrix multiply plus add.
+        if (
+            fuse_markov_add
+            and self.training
+            and type(self.markov_head) is VanillaMarkovHead
+            and base_logits.is_contiguous()
+            and not torch.is_autocast_enabled(base_logits.device.type)
+            and base_logits.dtype == self.markov_head.markov_w2.weight.dtype
+        ):
+            latent = self.markov_head.get_prev_embeddings(prev_token_ids)
+            return torch.addmm(
+                base_logits.view(-1, base_logits.size(-1)),
+                latent.reshape(-1, latent.size(-1)),
+                self.markov_head.markov_w2.weight.t(),
+            ).view_as(base_logits)
         return self.markov_head.apply_block_logits(
             base_logits,
             token_ids=prev_token_ids,
