@@ -37,8 +37,14 @@ def options():
     p.add_argument("--pattern", default="*step*", help="Directory glob under --model-root (step2658 or step-2658)")
     p.add_argument("--data-dir", type=Path, help="Local dataset files prepared by prepare_dspark_eval_data.py")
     p.add_argument("--belle-path", type=Path, help="BELLE held-out conversation JSONL")
+    p.add_argument("--swebench-path", type=Path, help="Agent trajectory JSONL (default: DATA_DIR/swebench.jsonl)")
+    p.add_argument("--swebench-bounds", type=int, nargs="+", default=[2048, 4096, 8192, 16384, 32768, 65536],
+                   help="Inclusive prompt token upper bounds, capped at max-model-len minus output budget")
+    p.add_argument("--swebench-per-bucket", type=int, default=128)
+    p.add_argument("--swebench-max-tokens", type=int, default=1024)
+    p.add_argument("--swebench-seed", type=int, default=42)
     p.add_argument("--steps", nargs="+", type=int)
-    p.add_argument("--datasets", nargs="+", choices=DATASETS, default=DEFAULT_DATASETS)
+    p.add_argument("--datasets", nargs="+", choices=(*DATASETS, "swebench"), default=DEFAULT_DATASETS)
     p.add_argument("--modes", nargs="+", choices=MODES, default=["greedy", "probabilistic"])
     p.add_argument("--port", type=int, default=11443)
     p.add_argument("--max-model-len", type=int, default=16384)
@@ -55,6 +61,14 @@ def options():
         p.error("Specify a valid port and positive concurrency, model length, and startup timeout")
     if len(set(args.datasets)) != len(args.datasets) or len(set(args.modes)) != len(args.modes):
         p.error("Specify each dataset and mode only once")
+    if "swebench" in args.datasets:
+        args.swebench_path = (args.swebench_path or (args.data_dir or Path("datasets")) / "swebench.jsonl").resolve()
+        if not args.swebench_path.is_file():
+            p.error(f"Missing SWE-bench trajectory JSONL: {args.swebench_path}")
+        if min(args.swebench_per_bucket, args.swebench_max_tokens, *args.swebench_bounds) < 1:
+            p.error("SWE-bench sample count, token budget and bounds must be positive")
+        if args.swebench_max_tokens >= args.max_model_len:
+            p.error("--swebench-max-tokens must be smaller than --max-model-len")
     if "belle" in args.datasets:
         args.belle_path = (args.belle_path or (args.data_dir or Path("datasets/train_3.5M_CN")) / "test_3.5M_CN.jsonl").resolve()
         if not args.belle_path.is_file():
@@ -62,7 +76,7 @@ def options():
     if args.data_dir:
         args.data_dir = args.data_dir.resolve()
         for dataset in args.datasets:
-            if dataset == "belle":
+            if dataset in ("belle", "swebench"):
                 continue
             files = (["gsm8k/train.jsonl", "gsm8k/test.jsonl"] if dataset == "gsm8k"
                      else [f"{dataset}.jsonl"])
@@ -147,7 +161,18 @@ def serving(a, checkpoint, mode, directory, *, benchmark=False):
             stop_group(server)
 
 
-def run_dataset(a, mode, dataset, out):
+def prepare_swebench(a, root):
+    python = str(a.python or a.vllm_dir / ".venv/bin/python")
+    subprocess.run([
+        python, str(REPO / "scripts/swebench_prefixes.py"), str(a.swebench_path), str(root),
+        str(a.target), "--size", str(a.swebench_per_bucket), "--seed", str(a.swebench_seed),
+        "--max-model-len", str(a.max_model_len), "--max-tokens", str(a.swebench_max_tokens),
+        "--bounds", *map(str, a.swebench_bounds),
+    ], check=True)
+    return json.loads((root / "swebench.json").read_text())
+
+
+def run_dataset(a, mode, dataset, out, *, frozen_path=None):
     out.mkdir()
     python = str(a.python or a.vllm_dir / ".venv/bin/python")
     env = dict(os.environ, VLLM_DIR=str(a.vllm_dir), PYTHON_BIN=python,
@@ -171,6 +196,11 @@ def run_dataset(a, mode, dataset, out):
         runner = "mtbench"
         env["EVAL_MTBENCH_DATASET"] = dataset
     cmd = ["bash", str(REPO / f"scripts/run_{runner}_with_acceptance.sh"), mode]
+    if dataset == "swebench":
+        cmd = [python, str(REPO / "scripts/eval_regen_vllm.py"), "--dataset", dataset,
+               "--data-path", str(frozen_path), "--port", str(a.port),
+               "--temperature", MODES[mode][0], "--max-concurrency", str(a.concurrency),
+               "--max-tokens", str(a.swebench_max_tokens), "--output-dir", str(out / "results")]
     with (out / "eval.log").open("w") as log:
         client = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,
                                   start_new_session=True)
@@ -289,13 +319,16 @@ def main():
     a.output_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="sweep-", dir=a.output_root)).resolve()
     print(f"Results: {root}", flush=True)
+    buckets = prepare_swebench(a, root) if "swebench" in a.datasets else []
+    tasks = [(dataset, bucket) for dataset in a.datasets
+             for bucket in (buckets if dataset == "swebench" else [None])]
     failed = False
     for step, checkpoint in jobs:
         for mode in a.modes:
             directory = root / checkpoint.name / mode
             directory.mkdir(parents=True)
             print(f"Starting {checkpoint.name} {mode}", flush=True)
-            pending = list(a.datasets)
+            pending = list(tasks)
             while pending:
                 with ExitStack() as stack:
                     startup_error = None
@@ -306,16 +339,22 @@ def main():
                     except (OSError, RuntimeError, ValueError) as exc:
                         startup_error = str(exc)
                     while pending:
-                        dataset = pending.pop(0)
-                        out = directory / dataset
+                        dataset, bucket = pending.pop(0)
+                        name = bucket["name"] if bucket else dataset
+                        out = directory / name
                         row = dict(checkpoint=checkpoint.name, step=step, mode=mode, dataset=dataset,
                                    temperature=float(MODES[mode][0]), top_p=TOP_P, top_k=TOP_K,
                                    draft_sample_method=MODES[mode][1], model=checkpoint.name, path=str(out))
+                        if bucket:
+                            row.update(context_bucket=name, min_prompt_tokens=bucket["min_prompt_tokens"],
+                                       max_prompt_tokens=bucket["max_prompt_tokens"],
+                                       num_prompts=bucket["num_prompts"], max_tokens=a.swebench_max_tokens)
                         try:
                             if startup_error is not None:
                                 raise RuntimeError(startup_error)
-                            print(f"Running {dataset}; log: {out}/eval.log", flush=True)
-                            metrics = run_dataset(a, mode, dataset, out)
+                            print(f"Running {name}; log: {out}/eval.log", flush=True)
+                            metrics = run_dataset(a, mode, dataset, out,
+                                                  frozen_path=root / f"{name}.jsonl" if bucket else None)
                             if server.poll() is not None:
                                 raise RuntimeError("vLLM exited during evaluation")
                             row.update(status="ok", **metrics)

@@ -152,7 +152,7 @@ async def snapshot(session, url):
         return {"url": url, "series": parse_metrics(await response.text())}
 
 
-async def generate(session, url, args, tasks, raw_path, *, payload_fn=None):
+async def generate(session, url, args, tasks, raw_path, *, payload_fn=None, token_prompts=False):
     payload_fn = payload_fn or request_payload
     semaphore = asyncio.Semaphore(args.max_concurrency)
 
@@ -166,7 +166,7 @@ async def generate(session, url, args, tasks, raw_path, *, payload_fn=None):
             }
             try:
                 async with session.post(
-                    url + "/v1/chat/completions",
+                    url + ("/v1/completions" if token_prompts else "/v1/chat/completions"),
                     json=payload_fn(args, task, index),
                     timeout=aiohttp.ClientTimeout(total=args.request_timeout_seconds),
                 ) as response:
@@ -176,7 +176,9 @@ async def generate(session, url, args, tasks, raw_path, *, payload_fn=None):
                     response.raise_for_status()
                 body = json.loads(text)
                 choice = body["choices"][0]
-                content = choice["message"]["content"]
+                if token_prompts and body["usage"]["prompt_tokens"] != len(task["prompt"]):
+                    raise ValueError("Server prompt length differs from frozen prefix")
+                content = choice["text"] if token_prompts else choice["message"]["content"]
                 if not isinstance(content, str) or not content.strip():
                     raise ValueError("Response has no nonempty assistant content")
                 result.update(

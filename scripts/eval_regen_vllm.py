@@ -42,7 +42,7 @@ def parse_args(argv=None):
         required=True,
         help="Training regen JSONL (conversations or messages).",
     )
-    parser.add_argument("--dataset", choices=("regen", "belle"), default="regen",
+    parser.add_argument("--dataset", choices=("regen", "belle", "swebench"), default="regen",
                         help="belle evaluates every record in the held-out split")
     parser.add_argument("--num-questions", type=int, default=256)
     parser.add_argument("--max-concurrency", type=int, default=32)
@@ -183,9 +183,8 @@ def load_tasks(args):
 
 
 def request_payload(args, task, index):
-    return {
+    payload = {
         "model": args.model,
-        "messages": task["messages"],
         "temperature": args.temperature,
         "top_p": args.top_p,
         "top_k": args.top_k,
@@ -194,8 +193,12 @@ def request_payload(args, task, index):
         "seed": args.seed + index,
         "n": 1,
         "stream": False,
-        "chat_template_kwargs": args.chat_template_kwargs,
     }
+    if "prompt" in task:
+        payload.update(prompt=task["prompt"], add_special_tokens=False)
+    else:
+        payload.update(messages=task["messages"], chat_template_kwargs=args.chat_template_kwargs)
+    return payload
 
 
 async def evaluate(args, tasks):
@@ -213,6 +216,12 @@ async def evaluate(args, tasks):
         seed_policy="seed + task index",
         tasks=tasks,
     )
+    frozen = getattr(args, "dataset", None) == "swebench"
+    if frozen:
+        config.update(prompt_policy="Frozen token IDs before assistant turns",
+                      sample_algorithm="Unique prefixes sampled once per length bucket",
+                      endpoint=url + "/v1/completions")
+        config.pop("tasks")  # Long token arrays are already saved in prompts.jsonl.
     for package in ("aiohttp",):
         try:
             config[package + "_version"] = importlib.metadata.version(package)
@@ -242,6 +251,7 @@ async def evaluate(args, tasks):
             tasks,
             out / "responses.jsonl",
             payload_fn=request_payload,
+            token_prompts=frozen,
         )
         if before is not None:
             await asyncio.sleep(args.metrics_wait_seconds)
@@ -284,7 +294,11 @@ async def evaluate(args, tasks):
 
 def main(argv=None):
     args = parse_args(argv)
-    tasks = load_tasks(args)
+    if args.dataset == "swebench":
+        with args.data_path.open() as stream:
+            tasks = [json.loads(line) for line in stream]
+    else:
+        tasks = load_tasks(args)
     return asyncio.run(evaluate(args, tasks))
 
 
