@@ -174,6 +174,72 @@ def preprocess_conversations(
     return results
 
 
+def preprocess_text_batch(
+    examples, *, tokenizer, template, max_length, is_preformatted, train_only_last_turn
+):
+    """Apply exactly the same conversation parsing for Arrow and online caches."""
+    # Handle different dataset formats
+    if is_preformatted:
+        # Handle pre-formatted text (should be in "text" column)
+        if "text" not in examples:
+            raise ValueError(
+                f"Expected 'text' column for is_preformatted=True, but found columns: {list(examples.keys())}"
+            )
+        processed = preprocess_conversations(
+            tokenizer,
+            examples["text"],
+            template,
+            max_length,
+            is_preformatted=True,
+            train_only_last_turn=train_only_last_turn,
+        )
+    else:
+        # Handle ShareGPT conversations
+        if "conversations" not in examples:
+            raise ValueError(
+                f"Expected 'conversations' column for is_preformatted=False, but found columns: {list(examples.keys())}"
+            )
+        conversations = examples.pop("conversations")
+        if "id" in examples:
+            examples.pop("id")
+        if "tools" in examples:
+            tools_raw = examples.pop("tools")
+            # Parse tools: handle JSON strings from safe_conversations_generator
+            tools = []
+            for tool_item in tools_raw:
+                if isinstance(tool_item, str):
+                    try:
+                        tools.append(json.loads(tool_item))
+                    except json.JSONDecodeError:
+                        warnings.warn(
+                            f"Failed to parse tools JSON string: {tool_item[:100]}..."
+                        )
+                        tools.append([])
+                elif isinstance(tool_item, list):
+                    tools.append(tool_item)
+                elif tool_item is None:
+                    tools.append([])
+                else:
+                    warnings.warn(
+                        f"Unexpected tools type: {type(tool_item)}, using empty list"
+                    )
+                    tools.append([])
+        else:
+            tools = [[] for _ in range(len(conversations))]
+        processed = preprocess_conversations(
+            tokenizer,
+            conversations,
+            template,
+            max_length,
+            is_preformatted=False,
+            train_only_last_turn=train_only_last_turn,
+            tools=tools,
+            **examples,
+        )
+
+    return processed
+
+
 def build_eagle3_dataset(
     dataset: HFDataset,
     tokenizer: PreTrainedTokenizer,
@@ -234,66 +300,10 @@ def build_eagle3_dataset(
     original_cols = dataset.column_names
 
     def preprocess_function(examples):
-        # Handle different dataset formats
-        if is_preformatted:
-            # Handle pre-formatted text (should be in "text" column)
-            if "text" not in examples:
-                raise ValueError(
-                    f"Expected 'text' column for is_preformatted=True, but found columns: {list(examples.keys())}"
-                )
-            processed = preprocess_conversations(
-                tokenizer,
-                examples["text"],
-                template,
-                max_length,
-                is_preformatted=True,
-                train_only_last_turn=train_only_last_turn,
-            )
-        else:
-            # Handle ShareGPT conversations
-            if "conversations" not in examples:
-                raise ValueError(
-                    f"Expected 'conversations' column for is_preformatted=False, but found columns: {list(examples.keys())}"
-                )
-            conversations = examples.pop("conversations")
-            if "id" in examples:
-                examples.pop("id")
-            if "tools" in examples:
-                tools_raw = examples.pop("tools")
-                # Parse tools: handle JSON strings from safe_conversations_generator
-                tools = []
-                for tool_item in tools_raw:
-                    if isinstance(tool_item, (str, list)):
-                        try:
-                            tools.append(json.loads(tool_item))
-                        except json.JSONDecodeError:
-                            warnings.warn(
-                                f"Failed to parse tools JSON string: {tool_item[:100]}..."
-                            )
-                            tools.append([])
-                    elif isinstance(tool_item, list):
-                        tools.append(tool_item)
-                    elif tool_item is None:
-                        tools.append([])
-                    else:
-                        warnings.warn(
-                            f"Unexpected tools type: {type(tool_item)}, using empty list"
-                        )
-                        tools.append([])
-            else:
-                tools = [[] for _ in range(len(conversations))]
-            processed = preprocess_conversations(
-                tokenizer,
-                conversations,
-                template,
-                max_length,
-                is_preformatted=False,
-                train_only_last_turn=train_only_last_turn,
-                tools=tools,
-                **examples,
-            )
-
-        return processed
+        return preprocess_text_batch(
+            examples, tokenizer=tokenizer, template=template, max_length=max_length,
+            is_preformatted=is_preformatted, train_only_last_turn=train_only_last_turn,
+        )
 
     # Process dataset only once
     if cache_dir and cache_key:

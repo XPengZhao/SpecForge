@@ -68,38 +68,61 @@ trainer processes. It checks service readiness and stops owned services on
 completion or failure. Service logs are in `outputs/$ATTEMPT/control/logs/`.
 Each new run requires fresh control and consumer-state paths.
 
-During startup, `[data-prep]` logs in the training terminal identify each
-preparation stage with `start`, `done`, or `failed`, elapsed seconds, and sample
-counts. Stages cover tokenizer/processor loading, draft configuration, input
-inspection, dataset loading, subset selection, shuffling, tokenization/cache
-loading, filtering, prompt-task construction, and capture metadata/pipeline
-resolution. Tokenization and filtering retain their dataset progress bars.
-`Building prompt tasks` reports scanned samples, rate, and ETA when the total
-is known; completion logs report accepted and skipped samples. Tokenized JSONL
-is streamed with an unknown total to avoid an extra full-file counting pass.
-
-For raw conversation input, `data.prompt_build_num_proc=16` enables ordered
-multiprocess task construction after tokenization. This is separate from
-`data.build_dataset_num_proc`, which controls tokenization/filtering. The default
-is one task-building process. Workers read the processed dataset directly, with
-at most two batches of 64 samples per worker queued for transfer to the parent.
-The final task list still resides in host RAM. Start with 8–16 workers rather than
-using all CPU cores: transferring Python lists and allocating the final list can
-limit scaling. Pre-tokenized JSONL retains its serial streaming path.
-
-For example, `stage=materialize_tasks start` without `done` means the producer
-is still constructing its task list, before any SGLang capture requests. These
-logs are flushed immediately to stderr and are separate from the SGLang service
-log. A cache path announces where cached tokenization is read/written; it does
-not by itself mean that processing has completed. Progress logs do not change
-the samples, cache keys, masks, or task ordering.
-
 For the full run, choose a new attempt name and omit the three `training.*`
 overrides above. The recipe limits training to 10,000 optimizer steps over up
 to ten passes through the data, recomputing teacher features each pass.
 Retained-service recovery uses the external
 [DSpark recipe](../../examples/configs/qwen3-4b-dspark-disaggregated.yaml) and
 the [recovery contract](../basic_usage/disaggregated_training.md#resume-and-freshness).
+
+### Reusable online prompt cache
+
+Full DSpark text runs with raw conversation files and a cache directory use
+`data.mmap_prompts=true` by default. The normal training command builds missing
+shards. To prepare the same cache on CPU before reserving GPUs, pass the same
+config, model, file list and preprocessing overrides to `--prepare-only`.
+
+```bash
+specforge train --prepare-only \
+  -c examples/configs/qwen3-8b-dspark-1server-dp7-disaggregated.yaml \
+  model.target_model_path=/data1/models/Qwen3-8B \
+  data.train_data_path="$DATA_PATH" data.max_prompts=0 \
+  data.build_dataset_num_proc=128
+```
+
+To reuse a trusted previous full run's tokenization, add
+`--import-legacy-cache` after `--prepare-only`. Use the original draft config,
+target, file order, paths, preprocessing options, `max_prompts` value and worker
+count. The importer reads Hugging Face Arrow streams named `*.pkl` and requires
+all worker shards for each uncached source. It never unpickles Python objects.
+Legacy keys do not verify tokenizer contents. Only import when the tokenizer,
+template and source files are unchanged and the original cache key was automatic.
+If unsure, omit the import option and build from the original data.
+
+Each source has its own directory under `data.cache_dir/online-prompts`.
+The key includes the absolute source path, size, modification time, tokenizer,
+template, length, turn policy and minimum supervised token count. Compatible
+draft models can share a cache when they can access the same files. Different
+machines need a shared directory, a copy with matching paths and timestamps,
+or independent caches. Change `data.cache_key` to force a new namespace.
+
+- A cold run loads the next file while a shared worker pool tokenizes and
+  filters the current one. Set `data.build_dataset_num_proc` to size this pool.
+  The producer writes each shard atomically. An interrupted run reuses all
+  completed shards. Logs report `stage=prompt_cache done`, `hit` and `samples`.
+- Allow five bytes per retained token and eight bytes per sample for the new
+  cache in addition to the raw data, HF caches and any old shards.
+- Training waits for all accepted counts to determine the schedule and global
+  shuffle. It shuffles compact indices and prefetches windows while capture
+  and training proceed. There is no full in-memory Python prompt list.
+- Ordered single-server replay verifies the prompt plan. Resuming a legacy
+  v1 plan requires one pass over its records. Multi-server completion order
+  can still vary. Cache reuse does not extend resume support to new topologies.
+
+Set `data.mmap_prompts=false` for the old eager path. Capped runs and
+pre-tokenized inputs also keep that path. `data.prompt_build_num_proc`
+only controls eager task construction. The mmap path retains the existing
+per-file shuffle and applies the training seed to epoch order.
 
 ## DSpark capture and memory
 

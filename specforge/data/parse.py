@@ -290,7 +290,7 @@ class GeneralParser(Parser):
                     add_special_tokens=False,
                 )
                 input_ids = encoding.input_ids[0]
-                token_offsets = encoding.offset_mapping[0].tolist()
+                token_offsets = encoding.offset_mapping[0]
             except NotImplementedError:
                 encoding = self.tokenizer(
                     conversation,
@@ -303,17 +303,16 @@ class GeneralParser(Parser):
             sequence_start = 0
         loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
+        if token_offsets is not None:
+            # Accept both the tokenizer's batched tensor and last-turn offset lists.
+            starts, ends = torch.as_tensor(token_offsets).reshape(-1, 2).unbind(1)
+
         for match in matches:
             content_start_char = match.start(1)
             content_end_char = match.end(1)
 
             if token_offsets is not None:
-                for token_idx, (token_start, token_end) in enumerate(token_offsets):
-                    if token_end <= content_start_char:
-                        continue
-                    if token_start >= content_end_char:
-                        continue
-                    loss_mask[token_idx] = 1
+                loss_mask.masked_fill_((ends > content_start_char) & (starts < content_end_char), 1)
                 continue
 
             # --- Core Alternative Operation: Calculate Token Index Based on Prefix String Length ---
@@ -355,14 +354,9 @@ class GeneralParser(Parser):
                     ignore_end_char = idx + len(token_str)
 
                     if token_offsets is not None:
-                        for token_idx, (token_start, token_end) in enumerate(
-                            token_offsets
-                        ):
-                            if token_end <= ignore_start_char:
-                                continue
-                            if token_start >= ignore_end_char:
-                                continue
-                            loss_mask[token_idx] = 0
+                        loss_mask.masked_fill_(
+                            (ends > ignore_start_char) & (starts < ignore_end_char), 0
+                        )
                         start = ignore_end_char
                         continue
 

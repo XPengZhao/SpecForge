@@ -189,7 +189,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="node-local rank for an explicit multi-node trainer launch",
     )
+    action = train.add_mutually_exclusive_group()
+    action.add_argument(
+        "--prepare-only", action="store_true",
+        help="build the full online DSpark text cache on CPU and exit",
+    )
     train.add_argument(
+        "--import-legacy-cache", action="store_true",
+        help="with --prepare-only, import trusted matching legacy Arrow .pkl shards",
+    )
+    action.add_argument(
         "--plan",
         action="store_true",
         help="print the resolved process plan without starting workers",
@@ -221,6 +230,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         from specforge.launch_plan import build_launch_plan, run_commands
 
         resolved = resolve_run(cfg)
+        if args.import_legacy_cache and not args.prepare_only:
+            parser.error("--import-legacy-cache requires --prepare-only")
+        if args.prepare_only:
+            from specforge.training.assembly import prepare_online_cache
+
+            count = prepare_online_cache(
+                resolved.config, resolved.algorithm, import_legacy=args.import_legacy_cache
+            )
+            print(f"Prepared {count} online prompts in {cfg.data.cache_dir}/online-prompts")
+            return 0
         plan = build_launch_plan(
             resolved.config,
             algorithm=resolved.algorithm,

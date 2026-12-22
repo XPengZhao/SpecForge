@@ -14,6 +14,7 @@ import logging
 from typing import Any, Callable, List, Mapping, Optional, Tuple
 
 from specforge.algorithms.registry import AlgorithmRegistration
+from specforge.data.prompt_stream import IndexedPrompts, PromptEpoch, PromptPrefetch
 from specforge.runtime.contracts import SampleRef
 from specforge.runtime.control_plane import DataFlowController
 from specforge.runtime.control_plane.metadata_store import (
@@ -460,6 +461,8 @@ def _epoch_online_prompts(
     """Build one deterministic, epoch-specific online prompt plan."""
     import random
 
+    if isinstance(prompts, IndexedPrompts):
+        return PromptEpoch(prompts, epoch, prompt_epochs, seed)
     indexed_prompts = list(enumerate(prompts))
     random.Random(int(seed) + int(epoch)).shuffle(indexed_prompts)
     if prompt_epochs == 1:
@@ -972,7 +975,7 @@ def build_disagg_online_producer(
     worker_lease = flow_control.prompt_lease(lease)
     build_start = time.perf_counter()
     prompt_epochs = _normalize_prompt_epochs(prompt_epochs)
-    if prompt_epochs > 1:
+    if prompt_epochs > 1 and not isinstance(prompts, IndexedPrompts):
         prompts = list(prompts)
     base_prompt_count = len(prompts) if hasattr(prompts, "__len__") else "unknown"
     producer_timing(
@@ -1098,7 +1101,11 @@ def build_disagg_online_producer(
         published_sizes = deque()
         dead: dict = {}  # worker_id -> last failure reason
 
+        prefetch = None
+
         def pool_drained() -> bool:
+            if prefetch is not None and prefetch.next_batch is not None:
+                return False
             st = controller.status()
             # leased counts too: a peer's in-flight lease may fail retryable
             # and come back — leaving then would strand it.
@@ -1168,6 +1175,8 @@ def build_disagg_online_producer(
                     progress.wait_seconds += time.perf_counter() - wait_start
                     _infl = channel.in_flight_remote()
                     _resident = resident_bytes()
+                if prefetch is not None:
+                    prefetch.refill()
                 try:
                     refs = w.run_once(max_tasks=worker_lease)
                 except Exception as exc:
@@ -1256,7 +1265,7 @@ def build_disagg_online_producer(
                     sleep(backpressure_poll_s)
 
         def ingest_epoch(epoch: int) -> None:
-            nonlocal expected_task_ids
+            nonlocal expected_task_ids, prefetch
             epoch_prompts = _epoch_online_prompts(
                 prompts,
                 epoch,
@@ -1264,6 +1273,16 @@ def build_disagg_online_producer(
                 seed=prompt_seed,
             )
             offset = max(0, prompt_skip - epoch * len(prompts)) if prompt_skip else 0
+            if isinstance(epoch_prompts, PromptEpoch):
+                epoch_prompts.skip = offset
+                if ordered_prompts:
+                    expected_task_ids = map(epoch_prompts.task_id, range(len(epoch_prompts)))
+                prefetch = PromptPrefetch(epoch_prompts, controller, worker_lease * len(workers))
+                producer_timing(
+                    f"streaming epoch={epoch + 1}/{prompt_epochs} prompts={len(epoch_prompts)} "
+                    f"prefetch={prefetch.size}"
+                )
+                return
             if offset:
                 epoch_prompts = epoch_prompts[offset:]
             if ordered_prompts:
@@ -1320,23 +1339,29 @@ def build_disagg_online_producer(
             for epoch in range(first_epoch, prompt_epochs):
                 if should_stop is not None and should_stop():
                     break
-                ingest_epoch(epoch)
                 if not live_workers:
                     raise RuntimeError(
                         f"all rollout workers were already dropped before "
                         f"epoch {epoch + 1}/{prompt_epochs} could run — "
                         f"dead workers: {dead}"
                     )
-                run_epoch_workers(live_workers)
+                ingest_epoch(epoch)
+                try:
+                    run_epoch_workers(live_workers)
+                finally:
+                    if prefetch is not None:
+                        prefetch.close()
                 stopped = should_stop is not None and should_stop()
                 if ordered_prompts and not stopped and next(expected_task_ids, None) is not None:
                     raise RuntimeError("capture ended before completing the ordered prompt plan")
                 live_workers = [w for w in live_workers if w.worker_id not in dead]
-                if dead and not stopped and not pool_drained():
-                    raise RuntimeError(
-                        f"all rollout workers exited with {len(dead)} dropped as "
-                        f"dead and prompts remaining — dead workers: {dead}"
-                    )
+                if not stopped and not pool_drained():
+                    if dead:
+                        raise RuntimeError(
+                            f"all rollout workers exited with {len(dead)} dropped as "
+                            f"dead and prompts remaining — dead workers: {dead}"
+                        )
+                    raise RuntimeError("producer exhausted max_rounds before draining the prompt pool")
                 if stopped:
                     break
                 st = controller.status()
@@ -1355,12 +1380,6 @@ def build_disagg_online_producer(
                     "producer finished with "
                     f"{st['prompts_failed']} terminally failed prompt(s); "
                     "refusing to publish a successful EOF for partial data"
-                )
-            if not stopped and (st["prompts_pending"] or st["prompts_leased"]):
-                raise RuntimeError(
-                    "producer exhausted max_rounds before draining the prompt "
-                    f"pool: pending={st['prompts_pending']} "
-                    f"leased={st['prompts_leased']}"
                 )
             producer_timing(
                 "drive_producer returning "

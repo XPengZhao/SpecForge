@@ -25,6 +25,7 @@ from typing import Callable, Optional, Sequence
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
 from specforge.data.preparation_progress import preparation_stage
+from specforge.data.prompt_stream import IndexedPrompts
 
 _PRODUCER_CLAIM_SUFFIX = ".producer_claim"
 _ONLINE_SCHEDULE_SUFFIX = ".schedule.json"
@@ -597,16 +598,23 @@ def _build_online(
         ordered = managed and len(_server_urls(cfg)) == 1
         if ordered:
             with preparation_stage("producer.verify_prompt_plan") as summary:
-                for index, prompt in enumerate(prompts):
-                    prompt.setdefault("task_id", f"prompt{index:012d}")
+                if isinstance(prompts, IndexedPrompts):
+                    prompts.ordered = True
+                else:
+                    for index, prompt in enumerate(prompts):
+                        prompt.setdefault("task_id", f"prompt{index:012d}")
+                version = None
+                if rebuild_checkpoint:
+                    checkpoint_path, state = read_producer_checkpoint(rebuild_checkpoint)
+                    version = (state.get(PLAN_KEY) or {}).get("version")
                 plan = prompt_plan(
                     prompts, seed=cfg.training.seed, epochs=cfg.training.num_epochs,
+                    version=version,
                     dp_size=cfg.deployment.trainer.nnodes * cfg.deployment.trainer.nproc_per_node,
                     batch_size=cfg.training.batch_size,
                     accumulation_steps=cfg.training.accumulation_steps,
                 )
                 if rebuild_checkpoint:
-                    checkpoint_path, state = read_producer_checkpoint(rebuild_checkpoint)
                     prompt_skip = validate_resume_plan(
                         state, plan, prompts, legacy_channel=cfg.training.resume_ref_channel,
                     )
