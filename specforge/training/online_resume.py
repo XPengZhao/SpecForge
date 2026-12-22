@@ -9,16 +9,24 @@ REBUILD_ENV = "SPECFORGE_ONLINE_REBUILD_CHECKPOINT"
 PLAN_SUFFIX = ".prompt-plan.json"
 
 
-def prompt_plan(prompts, *, seed, epochs, dp_size, batch_size, accumulation_steps):
-    digest = hashlib.sha256()
-    for prompt in prompts:
-        encoded = json.dumps(
-            prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode()
-        digest.update(encoded)
-        digest.update(b"\n")
+def prompt_plan(prompts, *, seed, epochs, dp_size, batch_size, accumulation_steps, version=None):
+    fingerprint = getattr(prompts, "fingerprint", None)
+    if version is None:
+        version = 2 if fingerprint is not None else 1
+    if version == 1:
+        # Reconstruct the original JSON digest when resuming an eager checkpoint.
+        digest = hashlib.sha256()
+        for prompt in prompts:
+            encoded = json.dumps(
+                prompt, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode()
+            digest.update(encoded)
+            digest.update(b"\n")
+        fingerprint = digest.hexdigest()
+    elif version != 2 or fingerprint is None:
+        raise ValueError("Unsupported prompt plan or missing mmap prompt fingerprint")
     return dict(
-        version=1, sha256=digest.hexdigest(), num_prompts=len(prompts),
+        version=version, sha256=fingerprint, num_prompts=len(prompts),
         seed=seed, epochs=epochs, dp_size=dp_size, batch_size=batch_size,
         accumulation_steps=accumulation_steps,
     )

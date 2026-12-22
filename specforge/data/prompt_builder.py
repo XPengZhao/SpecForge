@@ -45,6 +45,12 @@ def resolve_training_files(path):
     return files
 
 
+def source_cache_key(cache_key, source):
+    stat = os.stat(source)
+    identity = [cache_key, source, stat.st_size, stat.st_mtime_ns]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def prepare_prompt_tasks(
     path: str | os.PathLike[str] | list[str],
     tokenizer: Any,
@@ -88,9 +94,7 @@ def prepare_prompt_tasks(
             remaining = None if max_prompts in (None, 0) else max_prompts - len(tasks)
             if remaining == 0:
                 break
-            stat = os.stat(source)
-            identity = [cache_key, source, stat.st_size, stat.st_mtime_ns]
-            source_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            source_key = source_cache_key(cache_key, source)
             tasks.extend(prepare_prompt_tasks(
                 source, tokenizer, chat_template=chat_template, max_length=max_length,
                 is_preformatted=is_preformatted, train_only_last_turn=train_only_last_turn,

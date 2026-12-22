@@ -30,7 +30,7 @@ import json
 import os
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from specforge.algorithms.contracts import FeatureMode
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -410,6 +410,38 @@ def _prompt_cache_key(cfg: Config, *, path: Optional[str] = None) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def _can_cache_prompts(cfg, algorithm):
+    return (
+        algorithm.name == "dspark"
+        and cfg.model.input_modality == "text"
+        and cfg.data.mmap_prompts
+        and cfg.data.cache_dir
+        and not cfg.data.max_prompts
+        and bool(cfg.data.train_data_path)
+    )
+
+
+def prepare_online_cache(cfg, algorithm, *, import_legacy=False):
+    """Prepare the same disk format as the producer without launching services."""
+    from specforge.data.prompt_cache import prepare_cached_prompts
+    from specforge.training.model_loading import resolve_draft_config
+
+    if cfg.mode != "online" or not _can_cache_prompts(cfg, algorithm):
+        raise ValueError("--prepare-only requires full online DSpark text data with mmap_prompts")
+    if import_legacy and cfg.data.cache_key is not None:
+        raise ValueError("Legacy cache import requires automatic cache keys")
+    draft = resolve_draft_config(cfg, provider=algorithm.providers.model.draft_config)
+    prompts = prepare_cached_prompts(
+        cfg.data.train_data_path, _load_input_tools(cfg, algorithm),
+        data=cfg.data, target_model=cfg.model.target_model_path,
+        min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(cfg, draft),
+        legacy_key=_prompt_cache_key(cfg) if import_legacy else None,
+    )
+    if not prompts:
+        raise ValueError("Expected nonempty raw conversation data with valid training tokens")
+    return len(prompts)
+
+
 def _prepare_prompts(
     cfg: Config,
     tokenizer,
@@ -418,7 +450,7 @@ def _prepare_prompts(
     draft_config,
     path: Optional[str] = None,
     cache_key: Optional[str] = None,
-) -> List[dict]:
+) -> Sequence[dict]:
     """Prepare one prompt source with an optional path/cache namespace override.
 
     Training keeps the configured cache key. Evaluation supplies its own path
@@ -436,13 +468,22 @@ def _prepare_prompts(
     source_path = path or configured_path
     if not source_path:
         raise ValueError("prompt preparation requires a non-empty data path")
+    min_loss_tokens = algorithm.providers.model.minimum_loss_tokens(cfg, draft_config)
+    if path is None and cache_key is None and _can_cache_prompts(cfg, algorithm):
+        from specforge.data.prompt_cache import prepare_cached_prompts
+
+        cached = prepare_cached_prompts(
+            source_path, tokenizer, data=cfg.data, min_loss_tokens=min_loss_tokens,
+            target_model=cfg.model.target_model_path,
+        )
+        if cached is not None:
+            return cached
     if cache_key is None:
         cache_key = (
             cfg.data.cache_key
             if path is None and cfg.data.cache_key is not None
             else _prompt_cache_key(cfg, path=source_path)
         )
-    min_loss_tokens = algorithm.providers.model.minimum_loss_tokens(cfg, draft_config)
     return prepare_prompt_tasks(
         source_path,
         tokenizer,

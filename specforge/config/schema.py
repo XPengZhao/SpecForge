@@ -126,6 +126,8 @@ class DataConfig(StrictConfigModel):
     is_preformatted: bool = False
     train_only_last_turn: bool = False
     build_dataset_num_proc: int = Field(default=8, gt=0)
+    #: Cache full online DSpark text inputs as mmap shards and stream prompt tasks.
+    mmap_prompts: bool = True
     #: Processes constructing online tasks from the tokenized Arrow dataset.
     prompt_build_num_proc: int = Field(default=1, gt=0)
     #: Ordered background feature-loader workers. ``None`` preserves the
