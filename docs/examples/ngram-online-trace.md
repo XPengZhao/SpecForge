@@ -17,9 +17,23 @@ CUDA_VISIBLE_DEVICES=0 python scripts/run_ngram_diagnostics.py \
 
 默认：probabilistic draft、T=0.7、top-p=0.8、top-k=20、7 个 draft token、512 个不同 prompt、并发 32、端口 11443。需要带 on/off 采集改动的 vLLM 分支。评测和汇总默认使用 vLLM 的 `.venv/bin/python`，可用 `--python` 指定；该环境需要 aiohttp 和 numpy。
 
+### 独立 DSpark 基线
+
+默认 `--mode paired` 对同一 Engram 权重做开关消融。传入独立训练的 DSpark 权重时使用 `--mode baseline`，在基线自身生成的前缀上统计期望接受概率。两个模型的前缀可能不同，不能逐事件配对。
+
+```bash
+"$HOME/vllm/.venv/bin/python" scripts/run_ngram_diagnostics.py \
+  --mode baseline --dataset mtbench-zh \
+  --checkpoint "$DSPARK_CHECKPOINT" --target "$TARGET_MODEL" \
+  --vllm-dir "$HOME/vllm" --data-dir "$EVAL_DATA_DIR" \
+  --temperature 1 --top-p 1 --top-k -1 --concurrency 32
+```
+
+`summary/baseline.csv` 和 `result.json` 的 `baseline` 字段包含总体（position=-1）和各位置（从 0 开始）的统计。只计入实际到达的位置，含首次拒绝，跳过拒绝后的候选。`mean_a` 为目标与草稿分布的全词表重叠均值，计算方式与 paired 的 `mean_a_on` 一致。总体按事件加权。baseline 不生成残差或 on/off 贡献表。单独汇总 baseline trace 时给 `summarize_ngram_trace.py` 加 `--baseline`。
+
 ### 切换 sweep 数据集
 
-`--dataset` 支持 `gsm8k`、`humaneval`、`mtbench`、`math500`、`aime`、`regen`。例如：
+`--dataset` 支持 `gsm8k`、`humaneval`、`mtbench`、`mtbench-zh`、`math500`、`aime`、`regen`。例如：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/run_ngram_diagnostics.py \
@@ -36,6 +50,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/run_ngram_diagnostics.py \
 | gsm8k | 1319 | `gsm8k/test.jsonl`，few-shot 时还需 `gsm8k/train.jsonl` |
 | humaneval | 164 | `humaneval.jsonl` |
 | mtbench | 80（两轮共 160 个请求） | `mtbench.jsonl` |
+| mtbench-zh | 80（两轮共 160 个请求） | `mtbench-zh.jsonl` |
 | math500 | 500 | `math500.jsonl` |
 | aime | 30 | `aime.jsonl` |
 | regen | 512 个不同 prompt | `regen.jsonl` |
@@ -48,9 +63,9 @@ benchmark 复用 sweep 的原始评测器，按原顺序取前 `--num-prompts N`
 
 依赖与原评测器一致：HumanEval 需要 evalplus；MATH-500/AIME 需要 math-verify，在线加载还需 datasets；GSM8K 使用指定 vLLM 仓库内的 evaluator（requests、regex、tqdm）。
 
-脚本沿用 sweep 的服务启动、健康检查和进程清理逻辑，自动开启 V2 runner、paired tracing，保留 CUDA Graph。评测结束先停止自己启动的服务，再汇总完整 trace。端口已占用时直接报错；失败和中断都会清理本次服务，保留日志。服务默认名称为 `qwen3-4b`。
+脚本沿用 sweep 的服务启动、健康检查和进程清理逻辑，自动开启 V2 runner 和所选采集模式，保留 CUDA Graph。评测结束先停止自己启动的服务，再汇总完整 trace。端口已占用时直接报错；失败和中断都会清理本次服务，保留日志。服务默认名称为 `qwen3-4b`。
 
-输出在 `$HOME/outputs/ngram-diagnostics/ngram-随机后缀/`：`result.json` 汇总 MAL、接受率和贡献；`summary/contributions.csv` 是分组贡献；`eval/` 保存 prompt/响应；`trace/` 保存服务端记录；`serve.log`、`eval.log`、`summary.log` 保存各阶段日志，`run.json` 和 `serve.json` 保存命令及参数。可以通过 `--output-root` 改父目录，每次运行创建新目录。
+paired 模式输出在 `$HOME/outputs/ngram-diagnostics/ngram-随机后缀/`：`result.json` 汇总 MAL、接受率和贡献；`summary/contributions.csv` 是分组贡献；`eval/` 保存 prompt/响应；`trace/` 保存服务端记录；`serve.log`、`eval.log`、`summary.log` 保存各阶段日志，`run.json` 和 `serve.json` 保存命令及参数。可以通过 `--output-root` 改父目录，每次运行创建新目录。
 
 采样参数可直接追加，例如 `--temperature 1 --top-p 1 --top-k -1`；其他选项见 `--help`。下面的步骤适合需要手动管理服务的情况。
 

@@ -53,7 +53,7 @@ class RequestTrace:
             raise ValueError("Too many trace requests")
         rid = f"{self.prefix}{index:09d}"
         # Keep both MT-Bench turns in the same prompt fold for residual analysis.
-        family = messages[:1] if self.dataset == "mtbench" else prompt
+        family = messages[:1] if self.dataset in mtbench.MTBENCH_URLS else prompt
         family_hash = hashlib.sha256(
             json.dumps(family, ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
@@ -179,6 +179,8 @@ def evaluator_arguments(a):
             "--save-details",
             str(a.output_dir / "responses.jsonl"),
         ]
+    if a.dataset in mtbench.MTBENCH_URLS:
+        common += ["--dataset", a.dataset]
     return common + data + ["--output-dir", str(a.output_dir)]
 
 
@@ -249,7 +251,8 @@ def run(a):
             else:
                 evaluator = human if a.dataset == "humaneval" else mtbench
                 code = evaluator.main(argv)
-                report = json.loads((a.output_dir / f"{a.dataset}.json").read_text())
+                filename = "humaneval.json" if evaluator is human else "mtbench.json"
+                report = json.loads((a.output_dir / filename).read_text())
                 valid = code == 0 and report["valid_measurement"]
     finally:
         trace.finish(valid)
@@ -261,7 +264,7 @@ def main(argv=None):
     p.add_argument(
         "--dataset",
         required=True,
-        choices=("gsm8k", "humaneval", "mtbench", "math500", "aime"),
+        choices=("gsm8k", "humaneval", *mtbench.MTBENCH_URLS, "math500", "aime"),
     )
     p.add_argument("--trace-prefix", required=True)
     p.add_argument("--host", default="http://127.0.0.1")

@@ -8,6 +8,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -56,8 +57,59 @@ def records(files, tasks, prefix):
                 yield row
 
 
+def summarize_baseline(rows, out, requests):
+    """Average exact overlap over reached prefixes, including the first rejection."""
+    groups = {}
+    traced = set()
+    total = 0
+    for row in rows:
+        total += 1
+        traced.add(row["trace_request_id"])
+        if "baseline_overlap" not in row or "contribution" in row:
+            raise ValueError("Expected baseline events from the updated vLLM branch")
+        overlap = row["baseline_overlap"]
+        if not math.isfinite(overlap) or not 0 <= overlap <= 1.000001:
+            raise ValueError(f"Invalid baseline overlap: {overlap}")
+        if not row["reached"]:
+            continue
+        for pos in (-1, row["position"]):
+            group = groups.setdefault(pos, dict(events=0, prompts=set(), overlap=0.0))
+            group["events"] += 1
+            group["prompts"].add(row["prompt_hash"])
+            group["overlap"] += overlap
+    if not groups:
+        raise ValueError("No reached baseline events")
+    records_out = [
+        dict(
+            scope="overall" if pos == -1 else "position",
+            position=pos,
+            cohort="reached",
+            events=g["events"],
+            prompts=len(g["prompts"]),
+            mean_a=g["overlap"] / g["events"],
+        )
+        for pos, g in sorted(groups.items())
+    ]
+    with (out / "baseline.csv").open("x", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(records_out[0]))
+        writer.writeheader()
+        writer.writerows(records_out)
+    summary = dict(
+        requests=requests,
+        requests_with_drafts=len(traced),
+        events=total,
+        reached_events=groups[-1]["events"],
+        baseline=records_out,
+    )
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--baseline", action="store_true", help="Summarize DSpark baseline overlap"
+    )
     p.add_argument("--eval-dir", type=Path, required=True)
     p.add_argument("--trace-dir", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
@@ -105,6 +157,10 @@ def main(argv=None):
     if not files:
         raise ValueError("No server trace files: check V2 runner and trace environment")
     args.output_dir.mkdir(parents=True, exist_ok=False)
+    if args.baseline:
+        return summarize_baseline(
+            records(files, tasks, config["trace_prefix"]), args.output_dir, len(tasks)
+        )
     db = sqlite3.connect(args.output_dir / "counts.sqlite")
     db.executescript(
         """CREATE TABLE counts (gram TEXT,pos INTEGER,n INTEGER,accepted INTEGER,rejected INTEGER,l1 REAL,PRIMARY KEY(gram,pos));

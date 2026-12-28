@@ -206,8 +206,9 @@ def test_paired_trace_flows_into_summary_and_csv(tmp_path):
 
 
 @pytest.mark.parametrize("fail_client", [False, True])
-def test_one_click_lifecycle_and_paired_configuration(
-    tmp_path, monkeypatch, fail_client
+@pytest.mark.parametrize("baseline", [False, True])
+def test_one_click_lifecycle_and_trace_configuration(
+    tmp_path, monkeypatch, fail_client, baseline
 ):
     from contextlib import contextmanager
     from scripts import run_ngram_diagnostics as runner
@@ -229,6 +230,7 @@ def test_one_click_lifecycle_and_paired_configuration(
             str(tmp_path / "vllm"),
             "--data-path",
             str(tmp_path / "data.jsonl"),
+            *(["--mode", "baseline"] if baseline else []),
             "--output-root",
             str(tmp_path / "out"),
         ]
@@ -238,7 +240,8 @@ def test_one_click_lifecycle_and_paired_configuration(
     @contextmanager
     def serving(a, ckpt, mode, directory, *, extra_env):
         assert mode == "probabilistic" and ckpt == args.checkpoint
-        assert extra_env["VLLM_NGRAM_TRACE_PAIRED"] == "1"
+        assert extra_env["VLLM_NGRAM_TRACE_PAIRED"] == str(int(not baseline))
+        assert extra_env["VLLM_NGRAM_TRACE_BASELINE"] == str(int(baseline))
         assert extra_env["VLLM_NGRAM_TRACE_CANDIDATES"] is None
         events.append("start")
         try:
@@ -257,11 +260,16 @@ def test_one_click_lifecycle_and_paired_configuration(
         else:
             assert events[-1] == "stop"
             events.append("summary")
+            assert ("--baseline" in cmd) == baseline
             out = Path(cmd[cmd.index("--output-dir") + 1])
             out.mkdir()
             (out / "summary.json").write_text(
                 json.dumps(
-                    dict(contributions=dict(enabled=True), requests_with_drafts=512)
+                    dict(
+                        contributions=dict(enabled=True),
+                        baseline=[{}],
+                        requests_with_drafts=512,
+                    )
                 )
             )
 
@@ -279,6 +287,8 @@ def test_one_click_lifecycle_and_paired_configuration(
         assert events == ["start", "eval", "stop", "summary"]
         result = json.loads((root / "result.json").read_text())
         assert result["status"] == "ok" and result["mal"] == 5.0
+        assert ("baseline" in result) == baseline
+        assert ("contributions" in result) != baseline
 
 
 @pytest.mark.parametrize(
@@ -287,6 +297,7 @@ def test_one_click_lifecycle_and_paired_configuration(
         ("gsm8k", 1319),
         ("humaneval", 164),
         ("mtbench", 80),
+        ("mtbench-zh", 80),
         ("math500", 500),
         ("aime", 30),
         ("regen", 512),
@@ -351,6 +362,8 @@ def test_dataset_launcher_defaults_and_native_arguments(tmp_path, dataset, count
         module = bridge.human if dataset == "humaneval" else bridge.mtbench
         parsed = module.parse_args(native)
         assert parsed.num_questions == count
+        if dataset.startswith("mtbench"):
+            assert parsed.dataset == dataset
     else:
         assert native[native.index("--num-shots") + 1] == "0"
         assert "--use-chat-completions" in native and "--save-details" in native
@@ -450,7 +463,10 @@ def test_summary_accepts_benchmark_manifest_and_separates_turns(tmp_path):
     assert {r["group_key"] for r in rows if r["scope"] == "turn"} == {"1", "2"}
 
 
-def test_mtbench_original_evaluator_runs_both_turns_with_trace(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dataset", ["mtbench", "mtbench-zh"])
+def test_mtbench_original_evaluator_runs_both_turns_with_trace(
+    tmp_path, monkeypatch, dataset
+):
     import aiohttp
     from scripts import eval_benchmark_ngram_trace as bridge
 
@@ -507,7 +523,7 @@ def test_mtbench_original_evaluator_runs_both_turns_with_trace(tmp_path, monkeyp
     code = bridge.main(
         [
             "--dataset",
-            "mtbench",
+            dataset,
             "--trace-prefix",
             "ngram-mt-",
             "--vllm-dir",
@@ -528,6 +544,8 @@ def test_mtbench_original_evaluator_runs_both_turns_with_trace(tmp_path, monkeyp
     ]
     manifest = json.loads((out / "trace_manifest.json").read_text())
     assert manifest["valid_measurement"] and len(manifest["tasks"]) == 2
+    assert manifest["dataset"] == dataset
+    assert len({t["prompt_family_sha256"] for t in manifest["tasks"]}) == 1
     assert (out / "acceptance.json").exists()
     assert aiohttp.ClientSession.post is post
 
@@ -624,3 +642,43 @@ def test_direction_prompt_fractions_are_auxiliary_and_family_is_deduplicated(tmp
     assert float(row["positive_prompt_fraction"]) == pytest.approx(2 / 3)
     assert float(row["positive_event_fraction"]) == pytest.approx(0.7)
     assert row["classification"] == "mixed_effect"
+
+
+def test_baseline_reached_overlap_and_uninstrumented_trace(tmp_path):
+    import csv
+
+    ev, traces, _, events = fixture_run(tmp_path)
+    argv = ["--baseline", "--eval-dir", str(ev), "--trace-dir", str(traces)]
+    with pytest.raises(ValueError, match="baseline events"):
+        summarize(argv + ["--output-dir", str(tmp_path / "old")])
+    for event, value in zip(events, [0.4, 0.99, 0.6, 0.2]):
+        event["baseline_overlap"] = value
+    events[2].update(accepted=True, first_rejection=False)
+    events[3].update(reached=True, first_rejection=True)
+    (traces / "trace-a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in events))
+    out = tmp_path / "out"
+    summarize(argv + ["--output-dir", str(out)])
+    rows = list(csv.DictReader((out / "baseline.csv").open()))
+    assert [r["position"] for r in rows] == ["-1", "0", "1"]
+    assert [r["events"] for r in rows] == ["3", "2", "1"]
+    assert [float(r["mean_a"]) for r in rows] == pytest.approx([0.4, 0.5, 0.2])
+    assert not (out / "contributions.csv").exists()
+
+
+def test_sweep_passes_trace_environment_to_server(tmp_path, monkeypatch):
+    from scripts import sweep_dspark_checkpoints as sweep
+
+    def intercept(cmd, *, env, **kwargs):
+        assert env["VLLM_NGRAM_TRACE_BASELINE"] == "1"
+        assert "VLLM_NGRAM_TRACE_CANDIDATES" not in env
+        raise RuntimeError("intercepted server launch")
+
+    monkeypatch.setenv("VLLM_NGRAM_TRACE_CANDIDATES", "stale")
+    monkeypatch.setattr(sweep.subprocess, "Popen", intercept)
+    args = SimpleNamespace(
+        port=0, vllm_dir=tmp_path, target=tmp_path, max_model_len=256, concurrency=2
+    )
+    extra = dict(VLLM_NGRAM_TRACE_BASELINE="1", VLLM_NGRAM_TRACE_CANDIDATES=None)
+    with pytest.raises(RuntimeError, match="intercepted server launch"):
+        with sweep.serving(args, tmp_path, "probabilistic", tmp_path, extra_env=extra):
+            pytest.fail("unexpected server")

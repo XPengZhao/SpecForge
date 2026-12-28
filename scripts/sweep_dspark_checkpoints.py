@@ -116,7 +116,7 @@ def stop_group(process):
 
 
 @contextmanager
-def serving(a, checkpoint, mode, directory, *, benchmark=False):
+def serving(a, checkpoint, mode, directory, *, benchmark=False, extra_env=None):
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", a.port))
@@ -136,6 +136,11 @@ def serving(a, checkpoint, mode, directory, *, benchmark=False):
         cmd.extend(["--no-enable-prefix-caching", "--generation-config", "vllm"])
         env.update(VLLM_BATCH_INVARIANT="0", VLLM_DSPARK_PROFILE="0",
                    DSPARK_TRITON_LOOKUP="1", DSPARK_ENGRAM_HEAD_GROUP="4")
+    for key, value in (extra_env or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     (directory / "serve.json").write_text(json.dumps(dict(command=cmd, gpu=env["CUDA_VISIBLE_DEVICES"]), indent=2))
     log = directory / "serve.log"

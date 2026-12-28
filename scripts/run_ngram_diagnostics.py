@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Start vLLM, evaluate a dataset, summarize Engram on/off, and stop.
+"""Start vLLM, evaluate a dataset, summarize draft acceptance, and stop.
 
 Uses the sweep service lifecycle; requires the instrumented vLLM branch and
-an exported Engram checkpoint. CUDA_VISIBLE_DEVICES selects the GPU.
+an exported DSpark or DSpark-Engram checkpoint. CUDA_VISIBLE_DEVICES selects the GPU.
 """
 
 import argparse
@@ -19,15 +19,27 @@ else:
     from sweep_dspark_checkpoints import REPO, read_metrics, serving, stop_group
 
 
-DEFAULT_COUNTS = dict(
-    regen=512, gsm8k=1319, humaneval=164, mtbench=80, math500=500, aime=30
-)
+DEFAULT_COUNTS = {
+    "regen": 512,
+    "gsm8k": 1319,
+    "humaneval": 164,
+    "mtbench": 80,
+    "mtbench-zh": 80,
+    "math500": 500,
+    "aime": 30,
+}
 
 
 def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--checkpoint", type=Path, required=True, help="Exported HF Engram directory"
+        "--checkpoint", type=Path, required=True, help="Exported HF draft directory"
+    )
+    p.add_argument(
+        "--mode",
+        choices=("paired", "baseline"),
+        default="paired",
+        help="Engram on/off on shared prefixes, or independent DSpark on its own prefixes",
     )
     p.add_argument("--dataset", choices=DEFAULT_COUNTS, default="regen")
     p.add_argument(
@@ -220,6 +232,8 @@ def commands(a, root, prefix):
         "--direction-min-prompts",
         str(a.direction_min_prompts),
     ]
+    if a.mode == "baseline":
+        summary.append("--baseline")
     return client, summary
 
 
@@ -250,7 +264,8 @@ def run(a):
         VLLM_USE_V2_MODEL_RUNNER="1",
         VLLM_NGRAM_TRACE_DIR=str(root / "trace"),
         VLLM_NGRAM_TRACE_PREFIX=prefix,
-        VLLM_NGRAM_TRACE_PAIRED="1",
+        VLLM_NGRAM_TRACE_PAIRED="1" if a.mode == "paired" else "0",
+        VLLM_NGRAM_TRACE_BASELINE="1" if a.mode == "baseline" else "0",
         VLLM_NGRAM_TRACE_TOPK=str(a.trace_topk),
         VLLM_NGRAM_TRACE_MAX_EVENTS=str(a.max_events),
         VLLM_NGRAM_TRACE_CANDIDATES=None,
@@ -264,7 +279,7 @@ def run(a):
     (root / "run.json").write_text(json.dumps(manifest, indent=2))
     print(f"Results: {root}", flush=True)
     try:
-        print("Starting vLLM with paired Engram tracing...", flush=True)
+        print(f"Starting vLLM with {a.mode} tracing...", flush=True)
         with serving(
             a, a.checkpoint, "probabilistic", root, extra_env=extra_env
         ) as server:
@@ -278,20 +293,22 @@ def run(a):
                     f"vLLM exited during evaluation; see {root / 'serve.log'}"
                 )
         # Stop the server first so all trace records are flushed before reading.
-        print("Summarizing contributions...", flush=True)
+        print("Summarizing draft acceptance...", flush=True)
         run_logged(summary, root / "summary.log")
         stats = json.loads((root / "summary/summary.json").read_text())
-        if not stats["contributions"]["enabled"]:
+        if a.mode == "paired" and not stats["contributions"]["enabled"]:
             raise RuntimeError("No paired events; use the updated vLLM branch")
         result = dict(
             status="ok",
+            mode=a.mode,
             dataset=a.dataset,
             checkpoint=str(a.checkpoint),
             path=str(root),
             **read_metrics(a.dataset, root / "eval"),
-            contributions=stats["contributions"],
             requests_with_drafts=stats["requests_with_drafts"],
         )
+        key = "baseline" if a.mode == "baseline" else "contributions"
+        result[key] = stats[key]
     except BaseException as exc:
         (root / "result.json").write_text(
             json.dumps(dict(status="failed", error=str(exc)), indent=2)
