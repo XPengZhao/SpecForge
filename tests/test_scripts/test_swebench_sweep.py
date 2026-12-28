@@ -129,3 +129,55 @@ def test_sweep_reuses_buckets(tmp_path, monkeypatch):
     assert len(prepared) == 1 and paths[:2] == paths[2:]
     rows = [json.loads(line) for line in (prepared[0] / "summary.jsonl").read_text().splitlines()]
     assert [row["max_prompt_tokens"] for row in rows] == [1, 2, 1, 2]
+
+
+def test_stats_and_parallel_sampling(tmp_path):
+    source = tmp_path / "data"
+    source.write_text("\n" + "".join(json.dumps({"messages": [
+        {"role": "user", "content": str(i)}, {"role": "assistant", "content": "x"}
+    ]}) + "\n" for i in [*range(24), 0, 100]))
+    args = SimpleNamespace(source=source, output=tmp_path / "stats", bounds=[1, 2, 5],
+                           max_model_len=4, max_tokens=2, size=3, seed=42, workers=2, stats_only=True)
+    stats = prepare(args, Tokenizer())
+    assert [b["eligible"] for b in stats] == [10, 14]
+    assert not list(args.output.glob("*.jsonl"))
+    args.stats_only = False
+    args.output = tmp_path / "parallel"
+    prepare(args, Tokenizer())
+    args.workers = 1
+    args.output = tmp_path / "serial"
+    prepare(args, Tokenizer())
+    for path in args.output.iterdir():
+        assert path.read_bytes() == (tmp_path / "parallel" / path.name).read_bytes()
+
+
+def test_incremental_reuses_fragments_and_cache(tmp_path):
+    from scripts.swebench_prefixes import prefixes, process_row
+
+    class ChatTokenizer:
+        calls = 0
+
+        def apply_chat_template(self, history, tokenize, **kwargs):
+            text = "".join(m["content"] + "<|im_end|>" for m in history) + "assistant"
+            return list(text.encode()) if tokenize else text
+
+        def encode(self, part, add_special_tokens):
+            assert not add_special_tokens
+            self.calls += 1
+            return list(part.encode())
+
+    tokenizer = ChatTokenizer()
+    row = {"messages": [
+        {"role": "user", "content": "问"},
+        {"role": "assistant", "content": "a"},
+        {"role": "user", "content": "b"},
+        {"role": "assistant", "content": "c"},
+    ]}
+    raw = json.dumps(row).encode()
+    (_, blocks, turns), hit = process_row(raw, (tokenizer, True, tmp_path))
+    assert not hit and tokenizer.calls == 4
+    actual = [(turn, [x for i in refs for x in blocks[i]]) for turn, refs in turns]
+    assert actual == list(prefixes(row, tokenizer))
+    assert process_row(raw, (tokenizer, True, tmp_path))[1]
+    assert tokenizer.calls == 4
+    assert not process_row(raw + b" ", (tokenizer, True, tmp_path))[1]

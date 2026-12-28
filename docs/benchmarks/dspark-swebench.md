@@ -58,3 +58,26 @@ checkpoint and mode. Compare the same `context_bucket` across checkpoints.
 Check `num_prompts`, `mean_input_tokens`, `mal`, `pos-1` through `pos-7`,
 and optionally `mal_per_request`. Length buckets may differ in task composition
 and agent stage, so they alone cannot isolate the effect of increasing context.
+
+## Count prefixes before a sweep
+
+Run this on the same machine and Python environment as the evaluator to warm
+the cache. This writes only the distribution to `swebench-stats.json` in the
+output directory, including empty buckets. It does not load model weights.
+
+```bash
+"$HOME/vllm/.venv/bin/python" scripts/swebench_prefixes.py \
+  "$HOME/datasets/swebench.jsonl" "$HOME/datasets/swebench-stats" /data1/models/Qwen3-4B \
+  --bounds 2048 4096 8192 16384 32768 65536 131072 \
+  --max-model-len 131072 --max-tokens 1024 --workers 16 --stats-only
+```
+
+The default is up to eight worker processes. Results are sampled in input order.
+For supported Qwen tokenizers, repeated text fragments ending at isolated
+`<|im_end|>` boundaries are encoded once per trajectory. Other tokenizers
+use full chat-template tokenization. Fast tokenizers cache token IDs under
+`~/.cache/specforge/swebench` per input line, tokenizer, template and library
+versions. The cache contains recoverable conversation text. Changing bucket
+bounds, output budget, sample count or seed reuses the token IDs. In the sweep
+use `--swebench-workers`, `--swebench-cache-dir` or `--swebench-no-cache`.
+The standalone equivalents are `--workers`, `--cache-dir` and `--no-cache`.

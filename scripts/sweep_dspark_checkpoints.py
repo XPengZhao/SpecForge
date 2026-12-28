@@ -42,6 +42,9 @@ def options():
                    help="Inclusive prompt token upper bounds, capped at max-model-len minus output budget")
     p.add_argument("--swebench-per-bucket", type=int, default=128)
     p.add_argument("--swebench-max-tokens", type=int, default=1024)
+    p.add_argument("--swebench-workers", type=int, default=min(8, os.cpu_count() or 1))
+    p.add_argument("--swebench-cache-dir", type=Path)
+    p.add_argument("--swebench-no-cache", action="store_true")
     p.add_argument("--swebench-seed", type=int, default=42)
     p.add_argument("--steps", nargs="+", type=int)
     p.add_argument("--datasets", nargs="+", choices=(*DATASETS, "swebench"), default=DEFAULT_DATASETS)
@@ -65,8 +68,8 @@ def options():
         args.swebench_path = (args.swebench_path or (args.data_dir or Path("datasets")) / "swebench.jsonl").resolve()
         if not args.swebench_path.is_file():
             p.error(f"Missing SWE-bench trajectory JSONL: {args.swebench_path}")
-        if min(args.swebench_per_bucket, args.swebench_max_tokens, *args.swebench_bounds) < 1:
-            p.error("SWE-bench sample count, token budget and bounds must be positive")
+        if min(args.swebench_workers, args.swebench_per_bucket, args.swebench_max_tokens, *args.swebench_bounds) < 1:
+            p.error("SWE-bench workers, sample count, token budget and bounds must be positive")
         if args.swebench_max_tokens >= args.max_model_len:
             p.error("--swebench-max-tokens must be smaller than --max-model-len")
     if "belle" in args.datasets:
@@ -167,6 +170,9 @@ def prepare_swebench(a, root):
         python, str(REPO / "scripts/swebench_prefixes.py"), str(a.swebench_path), str(root),
         str(a.target), "--size", str(a.swebench_per_bucket), "--seed", str(a.swebench_seed),
         "--max-model-len", str(a.max_model_len), "--max-tokens", str(a.swebench_max_tokens),
+        "--workers", str(a.swebench_workers),
+        *(["--cache-dir", str(a.swebench_cache_dir)] if a.swebench_cache_dir else []),
+        *(["--no-cache"] if a.swebench_no_cache else []),
         "--bounds", *map(str, a.swebench_bounds),
     ], check=True)
     return json.loads((root / "swebench.json").read_text())
