@@ -1103,13 +1103,28 @@ def build_disagg_online_producer(
 
         prefetch = None
 
-        def pool_drained() -> bool:
+        capture_lock = threading.Lock()
+        capturing = set()
+
+        def capture_once(w):
+            # Track calls, not leases: a failed capture can leave stale leases.
+            # Never hold the lock across an HTTP request.
+            with capture_lock:
+                capturing.add(w.worker_id)
+            try:
+                return w.run_once(max_tasks=worker_lease)
+            finally:
+                with capture_lock:
+                    capturing.remove(w.worker_id)
+
+        def pool_idle() -> bool:
             if prefetch is not None and prefetch.next_batch is not None:
                 return False
-            st = controller.status()
-            # leased counts too: a peer's in-flight lease may fail retryable
-            # and come back — leaving then would strand it.
-            return st["prompts_pending"] == 0 and st["prompts_leased"] == 0
+            # Only an active capture can still return a retry to the pool.
+            # Check pending under the same lock so a peer cannot lease between
+            # the two checks. Publications finish before the worker join.
+            with capture_lock:
+                return not capturing and controller.status()["prompts_pending"] == 0
 
         def reconcile_consumed_locked() -> int:
             consumed = channel.consumed_remote()
@@ -1178,7 +1193,7 @@ def build_disagg_online_producer(
                 if prefetch is not None:
                     prefetch.refill()
                 try:
-                    refs = w.run_once(max_tasks=worker_lease)
+                    refs = capture_once(w)
                 except Exception as exc:
                     if ordered_prompts:
                         raise RuntimeError(
@@ -1252,9 +1267,9 @@ def build_disagg_online_producer(
                         state["resident_bytes"] = projected_bytes
                         state["produced"] += len(refs)
                         log_progress("producing", produced=len(refs))
-                elif pool_drained():
+                elif pool_idle():
                     producer_timing(
-                        f"pool drained worker={w.worker_id} produced={state['produced']} "
+                        f"pool idle worker={w.worker_id} produced={state['produced']} "
                         f"elapsed={elapsed(drive_start)}"
                     )
                     return
@@ -1355,7 +1370,7 @@ def build_disagg_online_producer(
                 if ordered_prompts and not stopped and next(expected_task_ids, None) is not None:
                     raise RuntimeError("capture ended before completing the ordered prompt plan")
                 live_workers = [w for w in live_workers if w.worker_id not in dead]
-                if not stopped and not pool_drained():
+                if not stopped and not pool_idle():
                     if dead:
                         raise RuntimeError(
                             f"all rollout workers exited with {len(dead)} dropped as "
@@ -1365,6 +1380,33 @@ def build_disagg_online_producer(
                 if stopped:
                     break
                 st = controller.status()
+                # All workers joined. A lease with no owner still running can
+                # never produce a ref. Only tolerate it in the final drop-last
+                # tail, with the entire plan accounted for. The distributor
+                # still drains every complete window before signalling EOF.
+                leased = st["prompts_leased"]
+                if leased:
+                    planned = (
+                        base_prompt_count * prompt_epochs - prompt_skip
+                        if isinstance(base_prompt_count, int) else None
+                    )
+                    published = state["produced"]
+                    if (
+                        epoch + 1 != prompt_epochs
+                        or ordered_prompts
+                        or st["prompts_failed"]
+                        or planned != published + leased
+                        or published // consumer_quantum != planned // consumer_quantum
+                    ):
+                        raise RuntimeError(
+                            f"orphaned prompt leases after capture: leased={leased} "
+                            f"published={published} planned={planned} quantum={consumer_quantum}"
+                        )
+                    logger.warning(
+                        "Ignoring %d orphaned prompt leases in final drop-last tail "
+                        "(published=%d planned=%d quantum=%d)",
+                        leased, published, planned, consumer_quantum,
+                    )
                 producer_timing(
                     "epoch drained "
                     f"epoch={epoch + 1}/{prompt_epochs} "

@@ -178,6 +178,51 @@ class TestMultiServerProducer(unittest.TestCase):
         self.assertEqual(by_server.get("http://server0:30000"), seen0)
         self.assertEqual(by_server.get("http://server1:30001"), seen1)
 
+    def _drive_with_orphan(self, count, *, epochs=1):
+        backend = _FakeMooncakeStore()
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        adapters = [_adapter(store, _StubCaptureServer(backend)) for _ in range(2)]
+        channel = StreamingRefChannel(os.path.join(self._workdir(), "refs.jsonl"))
+        workers, drive = _build(
+            adapters, _prompts(count), store, channel,
+            lease=2, consumer_quantum=4, prompt_epochs=epochs,
+        )
+        controller = workers[0].controller
+        lease = controller.lease_prompt_tasks
+        lock = threading.Lock()
+        stranded = []
+
+        def strand_one(worker_id, max_tasks):
+            with lock:
+                tasks = lease(worker_id, max_tasks)
+                if tasks and not stranded:
+                    stranded.append(tasks.pop())
+                return tasks
+
+        with patch.object(controller, "lease_prompt_tasks", strand_one):
+            try:
+                produced = drive(max_rounds=100)
+            except RuntimeError:
+                self.assertFalse(channel.is_closed())
+                self.assertIn("orphaned prompt leases", channel.failure())
+                raise
+        self.assertTrue(channel.is_closed())
+        self.assertIsNone(channel.failure())
+        self.assertEqual(len(set(_published_sample_ids(channel.path))), produced)
+        return produced
+
+    def test_orphan_only_in_final_partial_window_closes_stream(self):
+        # Four trainable refs, one published tail ref, one stranded lease.
+        self.assertEqual(self._drive_with_orphan(6), 5)
+
+    def test_orphan_costing_an_optimizer_step_fails_instead_of_hanging(self):
+        with self.assertRaisesRegex(RuntimeError, "orphaned prompt leases"):
+            self._drive_with_orphan(8)
+
+    def test_orphan_in_intermediate_epoch_cannot_be_dropped(self):
+        with self.assertRaisesRegex(RuntimeError, "orphaned prompt leases"):
+            self._drive_with_orphan(6, epochs=2)
+
     def test_watermark_must_cover_one_consumer_optimizer_window(self):
         backend = _FakeMooncakeStore()
         stub = _StubCaptureServer(backend)
