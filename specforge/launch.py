@@ -871,6 +871,7 @@ def build_disagg_online_producer(
     prompt_epochs: int = 1,
     prompt_seed: int = 0,
     prompt_skip: int = 0,
+    prompt_progress=None,
     ordered_prompts: bool = False,
 ):
     """Producer side of an ONLINE disaggregated run (rollout pool).
@@ -1281,13 +1282,17 @@ def build_disagg_online_producer(
 
         def ingest_epoch(epoch: int) -> None:
             nonlocal expected_task_ids, prefetch
-            epoch_prompts = _epoch_online_prompts(
-                prompts,
-                epoch,
-                prompt_epochs,
-                seed=prompt_seed,
-            )
-            offset = max(0, prompt_skip - epoch * len(prompts)) if prompt_skip else 0
+            if prompt_progress is not None:
+                # Out-of-order capture has no scalar within-epoch cursor.
+                epoch_prompts = PromptEpoch(
+                    prompts, epoch, prompt_epochs, prompt_seed, progress=prompt_progress
+                )
+                offset = 0
+            else:
+                epoch_prompts = _epoch_online_prompts(
+                    prompts, epoch, prompt_epochs, seed=prompt_seed
+                )
+                offset = max(0, prompt_skip - epoch * len(prompts)) if prompt_skip else 0
             if isinstance(epoch_prompts, PromptEpoch):
                 epoch_prompts.skip = offset
                 if ordered_prompts:
@@ -1578,9 +1583,14 @@ def build_disagg_online_consumer(
             store = _resolve_metadata_store(metadata_store, metadata_db_path)
             if store is None or isinstance(store, NoOpMetadataStore):
                 raise ValueError("online consumer requires a retaining metadata ledger")
+            progress = None
+            if online_prompt_plan and online_prompt_plan.get("capture_mode") == "unordered":
+                from specforge.training.online_resume import PromptProgress
+                progress = PromptProgress(online_prompt_plan, resume_state, run_id=run_id)
             controller = DPAckController(
                 run_id,
                 is_authority=True,
+                on_durable_union=progress.record if progress is not None else None,
                 metadata_store=store,
                 feature_store=feature_store,
             )
@@ -1798,7 +1808,11 @@ def build_disagg_online_consumer(
         #: Rank 0's lifecycle-owned RefDistributor handle (None elsewhere), exposed
         #: for runtime observability. ``Trainer.fit()`` always stops it.
         if online_prompt_plan is not None:
-            trainer._controller.checkpoint_extra["online_prompt_plan"] = online_prompt_plan
+            from specforge.training.online_resume import PLAN_KEY, PROGRESS_KEY
+            trainer._controller.checkpoint_extra[PLAN_KEY] = online_prompt_plan
+            if dp_rank == 0 and progress is not None:
+                # Rank 0 serializes this live bitmap synchronously after the ack.
+                trainer._controller.checkpoint_extra[PROGRESS_KEY] = progress.bits
         trainer.ref_distributor = distributor
         if distributor is not None:
             distributor.start()

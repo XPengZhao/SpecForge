@@ -280,3 +280,21 @@ def test_late_read_failure_propagates_to_capture_channel(tmp_path):
         with pytest.raises(ValueError, match="bad cache row"):
             drive()
     assert (tmp_path / "refs.jsonl.failed").is_file()
+
+
+def test_parallel_resume_filters_mmap_by_original_row(tmp_path):
+    from specforge.data.prompt_stream import PromptEpoch
+    from specforge.training.online_resume import PLAN_KEY, PROGRESS_KEY, PromptProgress
+
+    prompts = prepare(source(tmp_path / "raw.jsonl", 41), options(tmp_path))
+    plan = prompt_plan(prompts, seed=42, epochs=1, dp_size=2, batch_size=1, accumulation_steps=2)
+    plan["capture_mode"] = "unordered"
+    initial = PromptProgress(plan, run_id="first")
+    original = PromptEpoch(prompts, 0, 1, 42, progress=initial)
+    done = {original[i]["task_id"] for i in (1, 3, 6, 9)}
+    initial.record([f"first:{key}" for key in done])
+    state = dict(global_step=1, epoch=0, epoch_batch=2, epoch_samples=2,
+                 world_size=2, batch_size=1, accumulation_steps=2)
+    state.update({PLAN_KEY: plan, PROGRESS_KEY: initial.bits})
+    rebuilt = PromptEpoch(prompts, 0, 1, 42, progress=PromptProgress(plan, state))
+    assert list(rebuilt) == [row for row in original if row["task_id"] not in done]

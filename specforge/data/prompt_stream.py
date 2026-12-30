@@ -17,7 +17,9 @@ class IndexedPrompts(Sequence):
 
 
 class PromptEpoch(Sequence):
-    def __init__(self, prompts, epoch, epochs, seed):
+    def __init__(self, prompts, epoch, epochs, seed, *, progress=None):
+        self.progress = progress
+        self.base = epoch * len(prompts)
         self.prompts = prompts
         self.epoch = epoch
         self.epochs = epochs
@@ -25,12 +27,19 @@ class PromptEpoch(Sequence):
         # Same Fisher-Yates draws as shuffling list(enumerate(prompts)).
         self.indices = array("I" if len(prompts) < 2**32 else "Q", range(len(prompts)))
         random.Random(int(seed) + int(epoch)).shuffle(self.indices)
+        # Filter AFTER shuffling so the remaining plan retains its relative order.
+        if progress is not None and progress.restored:
+            self.indices = array(self.indices.typecode, (
+                i for i in self.indices if self.base + i not in progress
+            ))
 
     def __len__(self):
         return len(self.indices) - self.skip
 
     def task_id(self, index):
         original = self.indices[self.skip + index]
+        if self.progress is not None:
+            return self.progress.task_id(self.base + original)
         if self.epochs == 1:
             return self.prompts.task_id(original)
         return f"epoch{self.epoch:04d}-prompt{original:012d}"
@@ -44,7 +53,7 @@ class PromptEpoch(Sequence):
             raise IndexError(index)
         original = self.indices[self.skip + index]
         item = self.prompts[original]
-        if self.epochs > 1:
+        if self.epochs > 1 or self.progress is not None:
             item = dict(item)
             metadata = dict(item.get("metadata") or {})
             if "task_id" in item:

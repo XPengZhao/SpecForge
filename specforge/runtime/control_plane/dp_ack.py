@@ -128,6 +128,7 @@ class DPAckController(DataFlowController):
             [Optional[str]], Optional[str]
         ] = _gather_cleanup_errors,
         feature_store=None,
+        on_durable_union: Optional[Callable[[List[str]], None]] = None,
         **kwargs,
     ) -> None:
         super().__init__(run_id, **kwargs)
@@ -136,6 +137,7 @@ class DPAckController(DataFlowController):
         self._sync_error = sync_error
         self._sync_cleanup_error = sync_cleanup_error
         self.feature_store = feature_store
+        self._on_durable_union = on_durable_union
 
     def ack_train_refs(
         self,
@@ -159,6 +161,8 @@ class DPAckController(DataFlowController):
                     global_step=global_step,
                     optimizer_durable=optimizer_durable,
                 )
+                if optimizer_durable and self._on_durable_union is not None:
+                    self._on_durable_union(union)
             except BaseException as exc:
                 commit_error = f"{type(exc).__name__}: {exc}"
         commit_error = self._sync_error(commit_error)
