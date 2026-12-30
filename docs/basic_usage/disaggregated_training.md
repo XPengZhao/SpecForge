@@ -441,7 +441,7 @@ supervisor handles that lifecycle.
 
 ### Managed-local: rebuild from a checkpoint
 
-A managed-local run with **one capture server** can restart its services and
+A managed-local run with one or multiple capture servers can restart its services and
 rebuild the stream from an immutable checkpoint directory. Keep the original
 model, data, preprocessing, seed, producer epoch count, trainer topology, batch
 size, accumulation steps and `training.total_steps`. Use a new run ID, output
@@ -478,9 +478,20 @@ A checkpoint saved after natural stream exhaustion restores as a completed run:
 no samples are consumed, including any final incomplete window previously dropped.
 
 New checkpoints record a fingerprint of the prepared prompts and their ordering
-parameters. A mismatch fails before training. Capture must preserve prompt order;
-a capture failure stops the run instead of retrying samples out of order.
-For legacy checkpoints without that fingerprint, additionally supply:
+parameters. A mismatch fails before training. If the initial run loaded draft
+weights with `model.draft_checkpoint_path`, remove that override when setting
+`training.resume_from`. Keep the same draft configuration and trainable parameters.
+
+With multiple capture servers (for example, two teachers and six trainers),
+rank 0 records the acknowledged rows from all trainers in a checkpoint bitmap.
+Each bit identifies one original row in one epoch. Restarting filters those rows
+after shuffling, including when captures completed out of order or were retried.
+The remaining batch order and the contents of the incomplete final batch may
+change. Older multi-server checkpoints without the bitmap cannot be safely
+resumed this way. Keep the same capture mode across restarts.
+
+With one capture server, capture must preserve prompt order. A capture failure
+stops the run. For legacy single-server checkpoints without a fingerprint, supply:
 
 ```bash
 training.resume_ref_channel="$OLD_OUTPUT/control/refs.jsonl"
@@ -489,9 +500,7 @@ training.resume_ref_channel="$OLD_OUTPUT/control/refs.jsonl"
 The original journal must contain the complete consumed prefix in the expected
 order. This legacy check cannot prove unchanged input contents: retain the
 original dataset and preprocessing settings. Missing or reordered journals are
-rejected. Multi-capture-server reconstruction is not supported. Recomputed GPU
-features can have floating-point differences; this is not a bitwise GPU replay
-guarantee.
+rejected. Recomputed GPU features can have floating-point differences.
 
 ### External services: retain the existing stream
 

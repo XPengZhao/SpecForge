@@ -841,8 +841,6 @@ class Config(StrictConfigModel):
                     "managed_local requires the persisted training role to be auto"
                 )
             if self.training.resume_from is not None:
-                if len(managed_local.capture_servers) != 1:
-                    raise ValueError("managed resume requires exactly one capture server")
                 if self.training.resume_reset_data_position:
                     raise ValueError("managed resume cannot reset the data position")
             minimum_context_length = (

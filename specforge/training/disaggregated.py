@@ -527,7 +527,7 @@ def _build_online(
     )
 
     from specforge.training.online_resume import (
-        PLAN_KEY, PLAN_SUFFIX, REBUILD_ENV, prompt_plan, validate_resume_plan,
+        PLAN_KEY, PLAN_SUFFIX, REBUILD_ENV, PromptProgress, prompt_plan, validate_resume_plan,
         read_producer_checkpoint,
     )
     managed = os.environ.get("SPECFORGE_MANAGED_LOCAL_CHILD") == "1"
@@ -596,13 +596,16 @@ def _build_online(
             summary["samples"] = len(prompts)
         # Single-worker managed capture has a deterministic, fail-closed order.
         ordered = managed and len(_server_urls(cfg)) == 1
-        if ordered:
+        progress = None
+        if managed:
             with preparation_stage("producer.verify_prompt_plan") as summary:
-                if isinstance(prompts, IndexedPrompts):
-                    prompts.ordered = True
-                else:
-                    for index, prompt in enumerate(prompts):
-                        prompt.setdefault("task_id", f"prompt{index:012d}")
+                if ordered:
+                    if isinstance(prompts, IndexedPrompts):
+                        prompts.ordered = True
+                    else:
+                        for index, prompt in enumerate(prompts):
+                            prompt.setdefault("task_id", f"prompt{index:012d}")
+                state = None
                 version = None
                 if rebuild_checkpoint:
                     checkpoint_path, state = read_producer_checkpoint(rebuild_checkpoint)
@@ -614,12 +617,18 @@ def _build_online(
                     batch_size=cfg.training.batch_size,
                     accumulation_steps=cfg.training.accumulation_steps,
                 )
+                if not ordered:
+                    plan["capture_mode"] = "unordered"
+                    progress = PromptProgress(plan, state)
                 if rebuild_checkpoint:
                     prompt_skip = validate_resume_plan(
                         state, plan, prompts, legacy_channel=cfg.training.resume_ref_channel,
                     )
                     del state
-                _write_control(channel_path + PLAN_SUFFIX, json.dumps({"plan": plan, "skip": prompt_skip, "checkpoint": checkpoint_path}))
+                _write_control(
+                    channel_path + PLAN_SUFFIX,
+                    json.dumps({"plan": plan, "skip": prompt_skip, "checkpoint": checkpoint_path}),
+                )
                 summary["resume_skip"] = prompt_skip
         if cfg.training.total_steps is None and cfg.training.max_steps is None:
             schedule = _online_schedule_payload(cfg, num_prompts=len(prompts))
@@ -687,6 +696,7 @@ def _build_online(
                 prompt_epochs=cfg.training.num_epochs,
                 prompt_seed=cfg.training.seed,
                 prompt_skip=prompt_skip,
+                prompt_progress=progress,
                 ordered_prompts=ordered,
                 lease=cfg.runtime.producer_lease,
                 in_flight_high_watermark=in_flight_high_watermark,
@@ -790,7 +800,7 @@ def _build_online(
     total_steps = cfg.training.total_steps
     if total_steps is None and cfg.training.max_steps is None:
         total_steps = _read_online_total_steps(cfg, channel_path)
-    if managed and len(_server_urls(cfg)) == 1:
+    if managed:
         _wait_for(channel_path + PLAN_SUFFIX,
                   timeout_s=_optional_timeout_s("DISAGG_PEER_WAIT_TIMEOUT"),
                   failure_path=channel_path + ".failed")

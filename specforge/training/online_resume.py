@@ -1,10 +1,11 @@
-"""Small, deterministic cursor contract for rebuilt managed online streams."""
+"""Checkpoint cursors for ordered capture and consumed row IDs for parallel capture."""
 
 import hashlib
 import itertools
 import json
 
 PLAN_KEY = "online_prompt_plan"
+PROGRESS_KEY = "online_consumed_bitmap"
 REBUILD_ENV = "SPECFORGE_ONLINE_REBUILD_CHECKPOINT"
 PLAN_SUFFIX = ".prompt-plan.json"
 
@@ -108,3 +109,60 @@ def validate_resume_plan(state, plan, prompts, *, legacy_channel=None):
             if not prompt.get("task_id") or ref.get("source_task_id") != prompt["task_id"]:
                 raise ValueError(f"legacy publication order differs from rebuilt plan at sample {index}; refusing ambiguous replay")
     return cursor
+
+
+class PromptProgress:
+    """Checkpoint one bit per (epoch, original row), independent of capture order."""
+
+    def __init__(self, plan, state=None, *, run_id=None):
+        self.size = plan["num_prompts"] * plan["epochs"]
+        self.quantum = plan["dp_size"] * plan["batch_size"] * plan["accumulation_steps"]
+        self.prefix = f"{run_id}:plan-"
+        self.restored = state is not None
+        nbytes = (self.size + 7) // 8
+        if state is None:
+            self.bits = bytearray(nbytes)
+            return
+        if state.get(PLAN_KEY) != plan or PROGRESS_KEY not in state:
+            raise ValueError(
+                "multi-server resume requires a matching online prompt plan and "
+                "consumed bitmap; legacy unordered checkpoints cannot be replayed safely"
+            )
+        resume_cursor(state, plan)
+        bits = state[PROGRESS_KEY]
+        if not isinstance(bits, (bytes, bytearray)) or len(bits) != nbytes:
+            raise ValueError("invalid consumed bitmap length")
+        mask = int.from_bytes(bits, "little")
+        count = state["global_step"] * self.quantum
+        if mask.bit_length() > self.size or mask.bit_count() != count:
+            raise ValueError("consumed bitmap does not match the checkpoint step")
+        # Each epoch joins all workers before the next epoch can publish.
+        # A step may straddle epochs, but no earlier epoch can have holes.
+        rows = plan["num_prompts"]
+        boundary = count // rows * rows
+        earlier = (1 << boundary) - 1
+        if mask.bit_length() > boundary + rows or mask & earlier != earlier:
+            raise ValueError("consumed bitmap crosses an unfinished epoch")
+        self.bits = bytearray(bits)
+
+    @staticmethod
+    def task_id(index):
+        return f"plan-{index}"
+
+    def __contains__(self, index):
+        return bool(self.bits[index // 8] & (1 << (index % 8)))
+
+    def record(self, sample_ids):
+        """Called only on the authority, with the entire optimizer-step union."""
+        if len(sample_ids) != self.quantum:
+            raise ValueError("incomplete optimizer window in multi-server acknowledgement")
+        indices = set()
+        for sample_id in sample_ids:
+            if not sample_id.startswith(self.prefix):
+                raise ValueError(f"unexpected managed sample ID: {sample_id}")
+            index = int(sample_id[len(self.prefix):])
+            if not 0 <= index < self.size or index in self or index in indices:
+                raise ValueError(f"invalid or repeated managed sample ID: {sample_id}")
+            indices.add(index)
+        for index in indices:
+            self.bits[index // 8] |= 1 << (index % 8)

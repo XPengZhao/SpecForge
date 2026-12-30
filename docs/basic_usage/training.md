@@ -477,7 +477,7 @@ For a disaggregated offline resume, reuse the same manifest, feature store, and
 run id, then invoke `specforge train -c run.yaml --role consumer` with the
 checkpoint override; the producer never accepts a resume checkpoint.
 
-Managed-local online training with one capture server can rebuild a fresh stream
+Managed-local online training with one or more capture servers can rebuild a fresh stream
 from a checkpoint, restoring the optimizer, scheduler and consumed sample position.
 Use new attempt directories and keep the original data and training configuration;
 see [managed-local resume](disaggregated_training.md#managed-local-rebuild-from-a-checkpoint).
