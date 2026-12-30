@@ -57,6 +57,9 @@ def test_dspark_recipe_uses_full_vocab_and_original_offline_objective():
     )
     resolved = resolve_run(cfg)
     assert resolved.algorithm.name == "dspark"
+    assert cfg.training.num_epochs == 1
+    assert cfg.training.max_steps is None
+    assert cfg.training.total_steps is None
     assert not cfg.model.vocab_mapping_path
     assert not resolved.algorithm.providers.vocab_mapping_modes
     stream = resolved.algorithm.providers.server_streaming_for("text")

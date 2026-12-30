@@ -14,8 +14,8 @@ data:
   cache_dir: "./cache"
 training:
   strategy: "dspark"
-  num_epochs: 10
-  max_steps: 10000
+  # Derive the step count from complete global batches in the online prompt plan.
+  num_epochs: 1
   batch_size: 1
   accumulation_steps: 1
   fsdp_sharding: NO_SHARD
