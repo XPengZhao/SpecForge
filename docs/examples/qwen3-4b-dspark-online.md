@@ -227,6 +227,28 @@ rank 0 局部 microbatch loss 均值；比较聚合 loss 请用 `train/loss_weig
 `accept_rate@i` 和 `tau_probabilistic`，也不会以 top-1 accuracy 冒充接受率。
 
 
+### 原生 DFlash 训练加速
+
+使用本页的 Qwen3-4B DSpark YAML 时，将以下参数合入训练命令。保留原有的数据、
+并行和训练步数设置。DFlash JSON 默认每块 16 个位置，包含 1 个已知 anchor。
+
+```bash
+model.draft_model_config=configs/qwen3-4b-dflash.json \
+training.strategy=dflash training.loss_type=dflash \
+training.dspark_pack_valid_blocks=true \
+training.dspark_pack_mlp=true training.dspark_pack_attention=true \
+training.dspark_pack_context=true training.dflash_fused_ce=true \
+data.mmap_prompts=true profiling.timing=true
+```
+
+四个 packing 开关沿用 DSpark 的配置名。MLP 和注意力投影跳过填充块，
+上下文投影跳过不可见位置。块内保留完整的双向注意力，只有 LM Head
+按监督掩码逐位置筛选。有效 anchor 至少有一个监督位置，位置利用率的分母排除 anchor。
+
+`dflash_fused_ce` 对冻结的无偏置线性头分块计算 logits 和原精度 log-softmax，
+融合一阶 CE 反向。仍按原位置衰减和本地权重和归一化。分块矩阵乘法可能引入
+浮点舍入差异。模型加速开关默认关闭，全量在线文本的 mmap 缓存默认开启。
+
 ### 纯 DFlash 使用 DSpark 损失
 
 保持 DFlash 的模型配置与 `training.strategy=dflash`，增加：
@@ -241,6 +263,11 @@ training:
 ```
 
 该模式复用 DSpark 的 `0.1 * CE + 0.9 * L1`、位置衰减与跨 DP 有效权重归一化。
+单机双 Teacher、六个训练进程的完整示例见
+[`train_qwen3_4b_dflash_dp6.sh`](../../scripts/train_qwen3_4b_dflash_dp6.sh)。
+该脚本启用上面的四个 packing 开关，并使用 `training.dspark_fused_ce_l1=true`
+和 `training.dspark_async_denominator=true`。请关闭原生 CE 专用的
+`training.dflash_fused_ce`。脚本设置 `model.draft_block_size=8`，每块包含 1 个已知 anchor 和 7 个预测位置，衰减系数为 4.0。
 L1 是 draft/target 词表概率之差的绝对值之和。纯 DFlash 不增加 Markov 或
 confidence head，`dspark_confidence_head_alpha` 不参与该模式。
 `training.recompute_loss=true` 可启用与 DSpark 相同的损失重计算。

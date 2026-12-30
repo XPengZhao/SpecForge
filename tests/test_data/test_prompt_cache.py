@@ -298,3 +298,41 @@ def test_parallel_resume_filters_mmap_by_original_row(tmp_path):
     state.update({PLAN_KEY: plan, PROGRESS_KEY: initial.bits})
     rebuilt = PromptEpoch(prompts, 0, 1, 42, progress=PromptProgress(plan, state))
     assert list(rebuilt) == [row for row in original if row["task_id"] not in done]
+
+
+def test_native_dflash_prepare_and_reuse(tmp_path):
+    from specforge.application import resolve_run
+    from specforge.cli import main
+    from specforge.config import load_config
+    from specforge.data.prompt_cache import CachedPrompts
+    from specforge.training.assembly import _prepare_prompts
+
+    config = "examples/configs/qwen3-4b-dspark-1server-dp7-disaggregated.yaml"
+    path = tmp_path / "native.jsonl"
+    with path.open("w") as out:
+        for i in (5, 20, 40, 80):
+            print(json.dumps({"text": f"<|im_start|>assistant\n{i} " + "answer " * i}), file=out)
+    options = [
+        "training.strategy=dflash", "model.draft_model_config=configs/qwen3-4b-dflash.json",
+        "model.draft_block_size=8", f"data.train_data_path={path}",
+        f"data.cache_dir={tmp_path}/cache", "data.build_dataset_num_proc=1",
+        "data.is_preformatted=true", "data.max_prompts=0",
+    ]
+    cfg = load_config(config, options)
+    algorithm = resolve_run(cfg).algorithm
+
+    def read():
+        return _prepare_prompts(
+            cfg, tokenizer(), algorithm=algorithm, draft_config=SimpleNamespace(block_size=8)
+        )
+
+    cfg.data.mmap_prompts = False
+    eager = read()
+    assert eager
+    cfg.data.mmap_prompts = True
+    with patch("specforge.training.assembly._load_input_tools", return_value=tokenizer()):
+        assert main(["train", "--prepare-only", "-c", config, *options]) == 0
+    with patch("datasets.load_dataset", side_effect=AssertionError("cache miss")):
+        cached = read()
+    assert isinstance(cached, CachedPrompts)
+    assert cached[:] == eager

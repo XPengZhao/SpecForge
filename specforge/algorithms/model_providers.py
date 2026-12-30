@@ -412,6 +412,12 @@ def build_dflash_model(
                 dspark_kl_loss_alpha=cfg.training.dspark_kl_loss_alpha,
                 dspark_confidence_head_alpha=0.0,
                 recompute_loss=cfg.training.recompute_loss,
+                pack_valid_blocks=cfg.training.dspark_pack_valid_blocks,
+                pack_mlp=cfg.training.dspark_pack_mlp,
+                pack_attention=cfg.training.dspark_pack_attention,
+                pack_context=cfg.training.dspark_pack_context,
+                fused_ce_l1=cfg.training.dspark_fused_ce_l1,
+                async_denominator=cfg.training.dspark_async_denominator,
             ),
             target_config=_target_config,
         )
@@ -424,6 +430,11 @@ def build_dflash_model(
             **common,
             loss_type=cfg.training.loss_type,
             dpace_alpha=cfg.training.dpace_alpha,
+            pack_valid_blocks=cfg.training.dspark_pack_valid_blocks,
+            pack_mlp=cfg.training.dspark_pack_mlp,
+            pack_attention=cfg.training.dspark_pack_attention,
+            pack_context=cfg.training.dspark_pack_context,
+            fused_ce=cfg.training.dflash_fused_ce,
         ),
     )
 

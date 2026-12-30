@@ -412,7 +412,7 @@ def _prompt_cache_key(cfg: Config, *, path: Optional[str] = None) -> str:
 
 def _can_cache_prompts(cfg, algorithm):
     return (
-        algorithm.name == "dspark"
+        algorithm.name in {"dspark", "dflash"}
         and cfg.model.input_modality == "text"
         and cfg.data.mmap_prompts
         and cfg.data.cache_dir
@@ -427,7 +427,7 @@ def prepare_online_cache(cfg, algorithm, *, import_legacy=False):
     from specforge.training.model_loading import resolve_draft_config
 
     if cfg.mode != "online" or not _can_cache_prompts(cfg, algorithm):
-        raise ValueError("--prepare-only requires full online DSpark text data with mmap_prompts")
+        raise ValueError("--prepare-only requires full online DFlash/DSpark text data with mmap_prompts")
     if import_legacy and cfg.data.cache_key is not None:
         raise ValueError("Legacy cache import requires automatic cache keys")
     draft = resolve_draft_config(cfg, provider=algorithm.providers.model.draft_config)

@@ -152,6 +152,11 @@ class OnlineDFlashModel(nn.Module):
         loss_decay_gamma: Optional[float] = None,
         loss_type: str = "dflash",
         dpace_alpha: float = 0.5,
+        pack_valid_blocks: bool = False,
+        pack_mlp: bool = False,
+        pack_attention: bool = False,
+        pack_context: bool = False,
+        fused_ce: bool = False,
     ):
         super().__init__()
         if loss_type not in _VALID_LOSS_TYPES:
@@ -171,6 +176,16 @@ class OnlineDFlashModel(nn.Module):
         self.loss_decay_gamma = loss_decay_gamma
         self.loss_type = loss_type
         self.dpace_alpha = dpace_alpha
+        if pack_mlp or pack_attention or pack_context:
+            from specforge.modeling.draft.dflash import DFlashDraftModel
+
+            if not isinstance(draft_model, DFlashDraftModel):
+                raise ValueError("DFlash backbone packing requires a Qwen DFlash draft")
+        self.pack_valid_blocks = pack_valid_blocks
+        self.pack_mlp = pack_mlp
+        self.pack_attention = pack_attention
+        self.pack_context = pack_context
+        self.fused_ce = fused_ce
 
     def _sample_anchor_positions(
         self, seq_len: int, loss_mask: torch.Tensor, device: torch.device
@@ -347,6 +362,54 @@ class OnlineDFlashModel(nn.Module):
         )
         return anchor_positions, block_keep_mask, output_hidden
 
+    def _draft_block_layout(self, keep):
+        from specforge.modeling.draft.dflash import DraftBlockLayout
+
+        rows = keep.flatten().nonzero().flatten()
+        if rows.numel() == keep.numel():
+            return None
+        # Keep one masked block on empty ranks for distributed backward.
+        return DraftBlockLayout(
+            rows=rows if rows.numel() else rows.new_zeros(1),
+            batch=keep.size(0),
+            blocks=keep.size(1),
+            block_size=self.block_size,
+            pack_mlp=self.pack_mlp,
+            pack_attention=self.pack_attention,
+        )
+
+    def _dflash_head(self, hidden, targets, mask, layout):
+        from specforge.algorithms.common.dflash_loss import linear_ce
+
+        labels = targets.reshape(-1)
+        fused = self.training and self.fused_ce
+        if not (self.training and self.pack_valid_blocks):
+            if layout is not None:
+                hidden = layout.restore(hidden)
+            return linear_ce(self.lm_head, hidden, labels, fused=fused)
+
+        # Keep the anchor and masked neighbours in bidirectional attention.
+        # Only the final token-wise projection may omit them. A DFlash mask
+        # can have holes, so selecting a prefix of each block is incorrect.
+        local_mask = mask.flatten(0, 1)
+        if layout is not None:
+            local_mask = local_mask.index_select(0, layout.rows)
+        rows = local_mask.flatten().nonzero().flatten()
+        dense_rows = rows
+        if layout is not None:
+            blocks = layout.rows.index_select(0, rows // self.block_size)
+            dense_rows = blocks * self.block_size + rows % self.block_size
+        selected = hidden.flatten(0, 1).index_select(0, rows)
+        ce, pred = linear_ce(
+            self.lm_head, selected, labels.index_select(0, dense_rows), fused=fused
+        )
+        # Restore only scalars, retaining the original reduction order and
+        # a differentiable zero for a rank with no supervised predictions.
+        return (
+            ce.new_zeros(labels.shape).index_copy_(0, dense_rows, ce),
+            pred.new_zeros(labels.shape).index_copy_(0, dense_rows, pred),
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -362,13 +425,17 @@ class OnlineDFlashModel(nn.Module):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
-        anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
-            input_ids=input_ids,
-            hidden_states=hidden_states,
-            loss_mask=loss_mask,
-        )
-
-        logits = self.lm_head(output_hidden)
+        layout = None
+        with region("draft_blocks"):
+            sampled = {}
+            if self.training and (self.pack_mlp or self.pack_attention):
+                anchors, keep = self._sample_anchor_positions(seq_len, loss_mask, device)
+                layout = self._draft_block_layout(keep)
+                sampled.update(anchor_positions=anchors, block_keep_mask=keep, draft_layout=layout)
+            anchor_positions, block_keep_mask, output_hidden = self._forward_draft_blocks(
+                input_ids=input_ids, hidden_states=hidden_states, loss_mask=loss_mask,
+                pack_context=self.training and self.pack_context, **sampled,
+            )
 
         # --- Labels: same-position prediction (position k predicts token anchor+k) ---
         label_offsets = torch.arange(0, self.block_size, device=device).view(1, 1, -1)
@@ -401,10 +468,11 @@ class OnlineDFlashModel(nn.Module):
         binary_eval_mask = weight_mask.view(-1)
 
         # --- Cross entropy ---
-        flat_logits = logits.view(-1, logits.size(-1))
         flat_targets = target_ids.view(-1)
-
-        loss_per_token = F.cross_entropy(flat_logits, flat_targets, reduction="none")
+        with region("loss", timed=True):
+            loss_per_token, pred_ids = self._dflash_head(
+                output_hidden, target_ids, weight_mask, layout
+            )
 
         if self.loss_type == "dflash":
             # Preserve the existing DFlash weighted-mean behavior.
@@ -436,7 +504,6 @@ class OnlineDFlashModel(nn.Module):
 
         # --- Accuracy ---
         with torch.no_grad():
-            pred_ids = torch.argmax(flat_logits, dim=-1)
             correct = (pred_ids == flat_targets) & (binary_eval_mask > 0.5)
             accuracy_denom = binary_eval_mask.sum()
             accuracy = correct.sum().float() / (accuracy_denom + 1e-6)
@@ -457,6 +524,10 @@ class OnlineDFlashModel(nn.Module):
                 denoms = {objective: objective_denom, "acc": accuracy_denom}
                 correct_by_position = correct.view_as(weight_mask).sum((0, 1))
                 count_by_position = weight_mask.sum((0, 1))
+                record_draft_positions(
+                    count_by_position[1:], block_keep_mask.numel(),
+                    prediction_mask=weight_mask[..., 1:],
+                )
                 ce_by_position = (token_loss * weight_mask).sum((0, 1))
                 # Slot 0 is the known anchor, not a draft prediction.
                 for position in range(1, self.block_size):
@@ -813,6 +884,10 @@ class OnlineDSparkModel(OnlineDFlashModel):
             num_anchors=num_anchors,
             loss_decay_gamma=loss_decay_gamma,
             loss_type="dflash",
+            pack_valid_blocks=pack_valid_blocks,
+            pack_mlp=pack_mlp,
+            pack_attention=pack_attention,
+            pack_context=pack_context,
         )
         self.loss_type = "dspark"
         self.dspark_loss_mode = dspark_loss_mode
@@ -821,16 +896,12 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.dspark_kl_loss_alpha = dspark_kl_loss_alpha
         self.dspark_confidence_head_alpha = dspark_confidence_head_alpha
         self.recompute_loss = recompute_loss
-        self.pack_valid_blocks = pack_valid_blocks
         self.fused_ce_l1 = fused_ce_l1
-        if pack_mlp or pack_attention or pack_context or fuse_markov_add:
+        if fuse_markov_add:
             from specforge.modeling.draft.dspark import DSparkDraftModel
 
             if not isinstance(draft_model, DSparkDraftModel):
-                raise ValueError("DSpark backbone packing and Markov addmm require Qwen3 DSpark")
-        self.pack_mlp = pack_mlp
-        self.pack_attention = pack_attention
-        self.pack_context = pack_context
+                raise ValueError("Markov addmm requires Qwen3 DSpark")
         self.async_denominator = async_denominator
         self.fuse_markov_add = fuse_markov_add
 
@@ -1302,21 +1373,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
                 )
                 sampled.update(anchor_positions=anchors, block_keep_mask=keep)
             if pack_backbone:
-                from specforge.modeling.draft.dflash import DraftBlockLayout
-
-                # Every kept DSpark anchor has a supervised first prediction.
-                # Compute the dynamic index once for every layer and the head.
-                rows = keep.flatten().nonzero().flatten()
-                if rows.numel() < keep.numel():
-                    # Keep one masked block on empty ranks for distributed backward.
-                    layout = DraftBlockLayout(
-                        rows=rows if rows.numel() else rows.new_zeros(1),
-                        batch=bsz,
-                        blocks=keep.size(1),
-                        block_size=self.block_size,
-                        pack_mlp=self.pack_mlp,
-                        pack_attention=self.pack_attention,
-                    )
+                layout = self._draft_block_layout(keep)
                 sampled["draft_layout"] = layout
             if overlap:
                 labels = self._build_dspark_labels_and_mask(input_ids, loss_mask, anchors, keep)
@@ -1482,22 +1539,34 @@ class OnlineDFlashDistillationModel(OnlineDSparkModel):
             raise ValueError("DFlash distillation requires target_last_hidden_states")
         if self.block_size < 2:
             raise ValueError("DFlash distillation requires anchor + at least one mask")
-        anchors, keep, output = self._forward_draft_blocks(
-            input_ids=input_ids, hidden_states=hidden_states, loss_mask=loss_mask,
+        pack_head = self.training and self.pack_valid_blocks
+        pack_body = self.training and (self.pack_mlp or self.pack_attention)
+        overlap = (
+            self.training and self.async_denominator
+            and torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
         )
         batch, sequence = input_ids.shape
-        # Discard the known anchor before LM projection and loss computation.
-        mask_output = output.reshape(batch, anchors.size(1), self.block_size, -1)[
-            ..., 1:, :
-        ]
-        # Removing the anchor leaves gaps between blocks. Feeding that 4D
-        # strided view to a frozen Linear dispatches many small batched GEMMs.
-        # Pack the much smaller hidden tensor once and project all mask rows
-        # together, as in the DSpark LM-head path.
-        flat_output = mask_output.reshape(-1, output.shape[-1])
-        logits = self.lm_head(flat_output).reshape(
-            batch, anchors.size(1), self.block_size - 1, -1
-        )
+        layout = pending = None
+        sampled = {}
+        if pack_body or overlap:
+            anchors, keep = self._sample_anchor_positions(sequence, loss_mask, input_ids.device)
+            sampled.update(anchor_positions=anchors, block_keep_mask=keep)
+            if pack_body:
+                layout = self._draft_block_layout(keep)
+                sampled["draft_layout"] = layout
+        if self.training and self.pack_context:
+            sampled["pack_context"] = True
+
+        def draft_blocks():
+            with region("draft_blocks"):
+                return self._forward_draft_blocks(
+                    input_ids=input_ids, hidden_states=hidden_states, loss_mask=loss_mask,
+                    **sampled,
+                )
+
+        if not overlap:
+            anchors, keep, output = draft_blocks()
         offsets = torch.arange(1, self.block_size, device=input_ids.device)
         indices = anchors.unsqueeze(-1) + offsets
         safe = indices.clamp(max=sequence - 1)
@@ -1506,6 +1575,34 @@ class OnlineDFlashDistillationModel(OnlineDSparkModel):
         valid = (indices < sequence) & keep.unsqueeze(-1) & (supervised > 0.5)
         # Same contiguous valid-prefix convention as DSpark acceptance/loss.
         valid = valid.int().cumprod(-1).bool()
-        return self._loss_and_metrics(
-            logits, targets, valid, safe, target_last_hidden_states,
-        )
+        anchor_slots = anchors.numel()
+        rows = None
+        if pack_head:
+            # A sampled DFlash anchor may have no valid next token. Use the
+            # prediction prefix, not the backbone keep mask, for the head.
+            rows = self._valid_rows(valid)
+
+            def pack(tensor):
+                return tensor.flatten(0, 1).index_select(0, rows).unsqueeze(0)
+
+            targets, valid = pack(targets), pack(valid)
+            base = (rows // anchors.size(1)).view(1, -1, 1) * target_last_hidden_states.size(1)
+            safe = pack(safe).clamp_min(1) + base
+            target_last_hidden_states = target_last_hidden_states.flatten(0, 1).unsqueeze(0)
+        if overlap:
+            pending = self._start_denominator(valid)
+            _, _, output = draft_blocks()
+
+        # Drop the known anchor before projecting mask positions.
+        if layout is not None:
+            output = layout.restore(output)
+        masks = output.reshape(batch, anchors.size(1), self.block_size, -1)[..., 1:, :]
+        if pack_head:
+            masks = pack(masks)
+        with region("lm_head"):
+            logits = self.lm_head(masks.reshape(-1, output.size(-1))).view(*valid.shape, -1)
+        with region("loss", timed=True):
+            return self._loss_and_metrics(
+                logits, targets, valid, safe, target_last_hidden_states,
+                anchor_slots=anchor_slots, pending=pending,
+            )

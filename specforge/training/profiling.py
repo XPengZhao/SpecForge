@@ -56,10 +56,13 @@ def region(name: str, *, timed: bool = False):
     return profiler.trace(name)
 
 
-def record_draft_positions(position_count, anchors: int) -> None:
+def record_draft_positions(position_count, anchors: int, *, prediction_mask=None) -> None:
     """Reuse the per-position accuracy denominators without a device sync."""
     profiler = _active.get()
     if profiler is not None and profiler.options.timing:
+        if prediction_mask is not None:
+            # Native DFlash masks may have gaps after the known anchor.
+            profiler._anchor_counts.append(prediction_mask.detach().ne(0).any(-1).sum())
         profiler._position_counts.append(position_count.detach())
         profiler._anchor_slots += anchors
 
@@ -100,6 +103,7 @@ class StepProfiler:
         self._events = []
         self._samples = 0
         self._position_counts = []
+        self._anchor_counts = []
         self._anchor_slots = 0
         self._context_projected = self._context_dense = 0
         self._peak_device: Optional[int] = None
@@ -186,16 +190,17 @@ class StepProfiler:
         if self._position_counts:
             import torch
 
-            # The validity mask is prefix-closed, so position 1 counts
-            # anchors with at least one supervised prediction. Weight by
-            # actual slots, including short batches, within this rank.
+            # Only DSpark has prefix-closed labels. Native DFlash counts
+            # any supervised prediction and excludes the anchor position.
             counts = torch.stack(self._position_counts).sum(0).cpu().tolist()
             if self._anchor_slots and counts:
-                values["valid_anchor_pct"] = 100 * counts[0] / self._anchor_slots
+                valid = torch.stack(self._anchor_counts).sum().item() if self._anchor_counts else counts[0]
+                values["valid_anchor_pct"] = 100 * valid / self._anchor_slots
                 values["valid_position_pct"] = 100 * sum(counts) / (
                     self._anchor_slots * len(counts)
                 )
             self._position_counts.clear()
+            self._anchor_counts.clear()
             self._anchor_slots = 0
         if self._context_dense:
             values["context_projected"] = self._context_projected

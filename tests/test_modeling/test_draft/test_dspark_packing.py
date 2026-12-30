@@ -174,13 +174,19 @@ def test_context_packing_is_training_only():
           torch.ones(2, 9), torch.randn(2, 9, 16))
 
 
-def _compare_ddp_denominator(rank, init_file):
+def _compare_ddp_denominator(rank, init_file, dflash):
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
     try:
         torch.manual_seed(75)
-        m = make_model(pack_context=True, fused_ce_l1=True)
+        if dflash:
+            from tests.test_optimizer.test_dflash_family_muon import online_dflash
+
+            m = online_dflash(distillation=True).float()
+            m.pack_context = m.fused_ce_l1 = True
+        else:
+            m = make_model(pack_context=True, fused_ce_l1=True)
         ddp = nn.parallel.DistributedDataParallel(m)
         ids = torch.randint(31, (2, 9))
         context = torch.randn(2, 9, 32)
@@ -209,6 +215,10 @@ def _compare_ddp_denominator(rank, init_file):
                 mask = torch.zeros_like(ids)
                 mask[:, :n if rank == 0 else 7] = 1
 
+                if dflash and rank == 0 and n == 0:
+                    # Two legal anchors, neither with a valid first prediction.
+                    mask[:, ::4] = 1
+
                 def step():
                     ddp.zero_grad(set_to_none=True)
                     torch.manual_seed(51)
@@ -229,7 +239,8 @@ def _compare_ddp_denominator(rank, init_file):
 
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
-def test_async_denominator_matches_sync_ddp(tmp_path):
+@pytest.mark.parametrize("dflash", [False, True])
+def test_async_denominator_matches_sync_ddp(tmp_path, dflash):
     torch.multiprocessing.spawn(
-        _compare_ddp_denominator, args=(tmp_path / "denominator",), nprocs=2, join=True
+        _compare_ddp_denominator, args=(tmp_path / "denominator", dflash), nprocs=2, join=True
     )

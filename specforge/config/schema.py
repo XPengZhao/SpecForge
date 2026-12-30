@@ -126,7 +126,7 @@ class DataConfig(StrictConfigModel):
     is_preformatted: bool = False
     train_only_last_turn: bool = False
     build_dataset_num_proc: int = Field(default=8, gt=0)
-    #: Cache full online DSpark text inputs as mmap shards and stream prompt tasks.
+    #: Cache full online DFlash/DSpark text inputs as mmap shards and stream prompt tasks.
     mmap_prompts: bool = True
     #: Processes constructing online tasks from the tokenized Arrow dataset.
     prompt_build_num_proc: int = Field(default=1, gt=0)
@@ -528,11 +528,13 @@ class TrainingConfig(StrictConfigModel):
     #: ``true`` saves ~2.6 GiB at 512x5x129280; ``false`` (default) disables
     #: recomputation (faster, more memory).
     recompute_loss: bool = False
-    #: Pack supervised DSpark blocks after attention, before vocabulary projection.
+    #: Native DFlash hard-label CE with a frozen, chunked vocabulary head.
+    dflash_fused_ce: bool = False
+    #: Pack supervised DSpark blocks or individual DFlash prediction positions.
     dspark_pack_valid_blocks: bool = False
     #: Share FP32 softmax for original DSpark CE/L1 training.
     dspark_fused_ce_l1: bool = False
-    #: Independent Qwen3 DSpark training fast paths.
+    #: Independent Qwen3 DFlash/DSpark training fast paths.
     dspark_pack_mlp: bool = False
     dspark_pack_attention: bool = False
     dspark_pack_context: bool = False
@@ -589,6 +591,8 @@ class TrainingConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _validate_training_shape(self):
+        if self.dflash_fused_ce and (self.strategy != "dflash" or self.loss_type != "dflash"):
+            raise ValueError("training.dflash_fused_ce requires native DFlash hard-label CE")
         if self.dspark_backbone_muon and (
             self.strategy not in {"dflash", "dspark"}
             or self.fsdp_sharding != "NO_SHARD"
@@ -734,8 +738,11 @@ class Config(StrictConfigModel):
                 "online training requires deployment.mode=disaggregated; "
                 "colocated online training is no longer supported"
             )
-        if self.training.dspark_async_denominator and self.training.strategy != "dspark":
-            raise ValueError("training.dspark_async_denominator requires DSpark training")
+        if self.training.dspark_async_denominator and not (
+            self.training.strategy == "dspark"
+            or (self.training.strategy == "dflash" and self.training.loss_type == "dspark")
+        ):
+            raise ValueError("training.dspark_async_denominator requires the DSpark loss")
         if self.data.dspark_supervision == "full_sequence" and (
             mode != "offline" or self.training.strategy != "dspark"
         ):

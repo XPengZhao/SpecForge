@@ -192,7 +192,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     action = train.add_mutually_exclusive_group()
     action.add_argument(
         "--prepare-only", action="store_true",
-        help="build the full online DSpark text cache on CPU and exit",
+        help="build the full online DFlash/DSpark text cache on CPU and exit",
     )
     train.add_argument(
         "--import-legacy-cache", action="store_true",
